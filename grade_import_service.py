@@ -18,7 +18,7 @@ from typing import Any, BinaryIO, Mapping, Sequence
 
 import httpx
 from openpyxl import load_workbook
-from supabase import Client, create_client
+from postgrest import SyncPostgrestClient
 
 
 MAX_ROWS_PER_BATCH = 500
@@ -490,8 +490,14 @@ class GradeImportService:
         self.anon_key = anon_key
         self.service_role_key = service_role_key
         self.timeout_seconds = timeout_seconds
-        self.db: Client = create_client(self.url, self.service_role_key)
-
+        self.db = SyncPostgrestClient(
+            f"{self.url}/rest/v1",
+            headers={
+                    "apikey": self.service_role_key,
+            },
+            timeout=self.timeout_seconds,
+        )
+        
     @classmethod
     def from_streamlit_secrets(cls, secrets: Mapping[str, Any]) -> "GradeImportService":
         return cls(
