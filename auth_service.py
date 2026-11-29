@@ -164,6 +164,104 @@ class SupabaseAuthService:
                 "Không thể làm mới phiên đăng nhập. Vui lòng đăng nhập lại."
             ) from exc
 
+    def send_password_recovery(self, email: str) -> None:
+        email = email.strip() if isinstance(email, str) else ""
+
+        if not email:
+            raise AuthServiceError("Vui lòng nhập email.")
+
+        try:
+            response = httpx.post(
+                f"{self.url}/auth/v1/recover",
+                params={
+                    "redirect_to": (
+                        "https://tracuudiem-thpt-tanchau.streamlit.app/"
+                    )
+                },
+                headers=self._headers(),
+                json={"email": email},
+                timeout=self.timeout_seconds,
+            )
+
+            if response.is_error:
+                raise AuthServiceError(
+                    "Không thể gửi email khôi phục mật khẩu. "
+                    "Vui lòng thử lại sau."
+                )
+
+        except AuthServiceError:
+            raise
+        except Exception as exc:
+            raise AuthServiceError(
+                "Không thể kết nối Supabase để gửi email khôi phục."
+            ) from exc
+
+    def verify_recovery_token(self, token_hash: str) -> AuthSession:
+        if not isinstance(token_hash, str) or not token_hash.strip():
+            raise AuthServiceError("Mã khôi phục mật khẩu không hợp lệ.")
+
+        try:
+            response = httpx.post(
+                f"{self.url}/auth/v1/verify",
+                headers=self._headers(),
+                json={
+                    "token_hash": token_hash.strip(),
+                    "type": "recovery",
+                },
+                timeout=self.timeout_seconds,
+            )
+
+            if response.is_error:
+                raise AuthServiceError(
+                    "Liên kết khôi phục không hợp lệ hoặc đã hết hạn. "
+                    "Vui lòng yêu cầu gửi email mới."
+                )
+
+            return self._parse_session(response.json())
+
+        except AuthServiceError:
+            raise
+        except Exception as exc:
+            raise AuthServiceError(
+                "Không thể xác minh liên kết khôi phục mật khẩu."
+            ) from exc
+
+    def update_password(
+        self,
+        access_token: str,
+        new_password: str,
+    ) -> None:
+        if not isinstance(access_token, str) or not access_token.strip():
+            raise AuthServiceError(
+                "Phiên khôi phục không hợp lệ. Vui lòng thực hiện lại."
+            )
+
+        if not isinstance(new_password, str) or len(new_password) < 8:
+            raise AuthServiceError(
+                "Mật khẩu mới phải có ít nhất 8 ký tự."
+            )
+
+        try:
+            response = httpx.put(
+                f"{self.url}/auth/v1/user",
+                headers=self._headers(access_token.strip()),
+                json={"password": new_password},
+                timeout=self.timeout_seconds,
+            )
+
+            if response.is_error:
+                raise AuthServiceError(
+                    "Không thể cập nhật mật khẩu. "
+                    "Vui lòng kiểm tra lại phiên xác thực."
+                )
+
+        except AuthServiceError:
+            raise
+        except Exception as exc:
+            raise AuthServiceError(
+                "Không thể kết nối Supabase để cập nhật mật khẩu."
+            ) from exc
+
     def sign_out(self, access_token: str) -> None:
         if not isinstance(access_token, str) or not access_token.strip():
             return
