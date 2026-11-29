@@ -376,8 +376,6 @@ if is_admin:
                             f"{selected_user.email}."
                         )
 
-                        st.session_state["confirm_password_recovery"] = False
-
                     except AdminServiceError as exc:
                         st.error(str(exc))
             else:

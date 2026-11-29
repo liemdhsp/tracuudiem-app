@@ -175,7 +175,7 @@ class SupabaseAuthService:
                 f"{self.url}/auth/v1/recover",
                 params={
                     "redirect_to": (
-                        "https://tracuudiem-thpt-tanchau.streamlit.app/"
+                        "https://tracuudiem-thpttanchau.streamlit.app/"
                     )
                 },
                 headers=self._headers(),
