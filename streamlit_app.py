@@ -4,7 +4,7 @@ import time
 import streamlit as st
 
 from auth_service import AuthServiceError, SupabaseAuthService
-
+from admin_service import AdminService, AdminServiceError
 
 # --------------------------------------------------
 # 1. CẤU HÌNH GIAO DIỆN
@@ -59,6 +59,19 @@ def get_auth_service():
             "Không thể đọc cấu hình Supabase từ Streamlit Secrets."
         ) from exc
 
+def get_admin_service(auth_service):
+    """Khởi tạo dịch vụ quản trị từ Streamlit Secrets."""
+    try:
+        return AdminService.from_streamlit_secrets(
+            st.secrets,
+            auth_service,
+        )
+    except AdminServiceError:
+        raise
+    except Exception as exc:
+        raise AdminServiceError(
+            "Không thể khởi tạo dịch vụ quản trị."
+        ) from exc
 
 # --------------------------------------------------
 # 3. KHỞI TẠO TRẠNG THÁI
@@ -103,6 +116,12 @@ def refresh_auth_if_needed(auth_service):
 try:
     auth_service = get_auth_service()
 except AuthServiceError as exc:
+    st.error(str(exc))
+    st.stop()
+
+try:
+    admin_service = get_admin_service(auth_service)
+except AdminServiceError as exc:
     st.error(str(exc))
     st.stop()
 
@@ -266,6 +285,110 @@ st.info(
     "tích hợp ở các bước tiếp theo."
 )
 
+# --------------------------------------------------
+# 8.1. KIỂM TRA QUYỀN QUẢN TRỊ
+# --------------------------------------------------
+
+is_admin = False
+
+access_token = st.session_state.get("auth_access_token")
+
+if access_token:
+    try:
+        admin_service.verify_admin(access_token)
+        is_admin = True
+
+    except AdminServiceError:
+        is_admin = False
+
+# --------------------------------------------------
+# 8.2. GIAO DIỆN QUẢN TRỊ TÀI KHOẢN
+# --------------------------------------------------
+
+if is_admin:
+    st.divider()
+    st.subheader("🔐 QUẢN TRỊ TÀI KHOẢN")
+
+    try:
+        users = admin_service.list_users(access_token)
+
+        if users:
+            st.write(f"**Tổng số tài khoản:** {len(users)}")
+
+            st.dataframe(
+                [
+                    {
+                        "Họ và tên": user.full_name,
+                        "Email": user.email,
+                        "Vai trò": user.role,
+                        "Trạng thái": (
+                            "Đang hoạt động"
+                            if user.is_active
+                            else "Đã vô hiệu hóa"
+                        ),
+                    }
+                    for user in users
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            active_users = [
+                user for user in users
+                if user.is_active
+            ]
+
+            if active_users:
+                selected_user = st.selectbox(
+                    "Chọn tài khoản cần khôi phục mật khẩu:",
+                    options=active_users,
+                    format_func=lambda user: (
+                        f"{user.full_name or user.email} "
+                        f"({user.email})"
+                    ),
+                    key="recovery_target_user",
+                )
+                st.warning(
+                    "Hệ thống sẽ gửi email khôi phục mật khẩu đến "
+                    "địa chỉ email của tài khoản được chọn."
+                )
+
+                confirm_recovery = st.checkbox(
+                    "Tôi xác nhận gửi email khôi phục mật khẩu "
+                    "cho tài khoản này.",
+                    key="confirm_password_recovery",
+                )
+
+                if st.button(
+                    "📧 Gửi email khôi phục mật khẩu",
+                    disabled=not confirm_recovery,
+                    use_container_width=True,
+                ):
+                    try:
+                        with st.spinner("Đang gửi email khôi phục mật khẩu..."):
+                            admin_service.send_recovery_email(
+                                access_token,
+                                selected_user.user_id,
+                            )
+
+                        st.success(
+                            f"Đã gửi yêu cầu khôi phục mật khẩu đến "
+                            f"{selected_user.email}."
+                        )
+
+                        st.session_state["confirm_password_recovery"] = False
+
+                    except AdminServiceError as exc:
+                        st.error(str(exc))
+            else:
+                st.warning(
+                    "Không có tài khoản đang hoạt động."
+                )
+        else:
+            st.info("Chưa có tài khoản nào trong hệ thống.")
+
+    except AdminServiceError as exc:
+        st.error(str(exc))
 
 # --------------------------------------------------
 # 9. ĐĂNG XUẤT
