@@ -135,6 +135,73 @@ class AdminService:
 
         return user_id
 
+    def verify_active_user(self, access_token: str) -> str:
+        """Verify the Auth identity and require an active user profile."""
+
+        if not isinstance(access_token, str) or not access_token.strip():
+            raise AdminServiceError(
+                "Phiên đăng nhập không hợp lệ. Vui lòng đăng nhập lại."
+            )
+
+        try:
+            actor_headers = {
+                "apikey": self.auth_service.anon_key,
+                "Authorization": f"Bearer {access_token.strip()}",
+                "Content-Type": "application/json",
+            }
+
+            response = httpx.get(
+                f"{self.url}/auth/v1/user",
+                headers=actor_headers,
+                timeout=self.timeout_seconds,
+            )
+            response.raise_for_status()
+            auth_user = response.json()
+            user_id = str(auth_user.get("id", "")).strip()
+
+            if not user_id:
+                raise AdminServiceError(
+                    "Không xác định được tài khoản đang đăng nhập."
+                )
+
+            result = (
+                self.db.table("user_profiles")
+                .select("id, role, is_active")
+                .eq("id", user_id)
+                .limit(1)
+                .execute()
+            )
+
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể xác minh trạng thái tài khoản. "
+                "Vui lòng thử đăng nhập lại."
+            ) from exc
+
+        profiles = result.data or []
+
+        if not profiles:
+            raise AdminServiceError(
+                "Tài khoản chưa có hồ sơ trong hệ thống."
+            )
+
+        profile = profiles[0]
+
+        if profile.get("is_active") is not True:
+            raise AdminServiceError(
+                "Tài khoản đã bị vô hiệu hóa. "
+                "Vui lòng liên hệ quản trị viên."
+            )
+
+        if profile.get("role") not in ("admin", "teacher"):
+            raise AdminServiceError(
+                "Tài khoản không có quyền truy cập hệ thống."
+            )
+
+        return user_id
+        
     def list_users(self, access_token: str) -> list[ManagedUser]:
         """Return user profiles only after verifying admin permission."""
 

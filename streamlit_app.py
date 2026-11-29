@@ -164,7 +164,16 @@ if (
         st.query_params.clear()
 
 refresh_auth_if_needed(auth_service)
+access_token = st.session_state.get("auth_access_token")
 
+if access_token and not st.session_state.get("recovery_mode"):
+    try:
+        admin_service.verify_active_user(access_token)
+
+    except AdminServiceError as exc:
+        clear_auth_session()
+        st.session_state["auth_notice"] = str(exc)
+        st.rerun()
 
 # --------------------------------------------------
 # 6. HIỂN THỊ THÔNG BÁO
