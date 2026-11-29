@@ -242,42 +242,6 @@ if not access_token:
         except AuthServiceError as exc:
             st.error(str(exc))
 
-        st.divider()
-
-    with st.expander("Quên mật khẩu?"):
-        st.write(
-            "Nhập email tài khoản để nhận liên kết đặt lại mật khẩu."
-        )
-
-        with st.form("forgot_password_form"):
-            recovery_email = st.text_input(
-                "Email khôi phục",
-                placeholder="Nhập email tài khoản",
-            )
-
-            recovery_submitted = st.form_submit_button(
-                "Gửi email khôi phục",
-                use_container_width=True,
-            )
-
-        if recovery_submitted:
-            if not recovery_email.strip():
-                st.error("Vui lòng nhập email.")
-            else:
-                try:
-                    with st.spinner("Đang gửi email khôi phục..."):
-                        auth_service.send_password_recovery(
-                            recovery_email
-                        )
-
-                    st.success(
-                        "Nếu email thuộc tài khoản hợp lệ, "
-                        "hệ thống sẽ gửi hướng dẫn khôi phục mật khẩu. "
-                        "Vui lòng kiểm tra hộp thư và thư mục Spam."
-                    )
-                except AuthServiceError as exc:
-                    st.error(str(exc))
-
     st.caption("© THPT Tân Châu")
     st.stop()
 
