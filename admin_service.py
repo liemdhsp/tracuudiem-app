@@ -45,6 +45,7 @@ class AdminService:
         self.url = supabase_url.rstrip("/")
         self.auth_service = auth_service
         self.timeout_seconds = timeout_seconds
+        self.service_role_key = service_role_key
         self.db = SyncPostgrestClient(
             f"{self.url}/rest/v1",
             headers={
@@ -233,3 +234,135 @@ class AdminService:
             raise AdminServiceError(
                 "Đã xảy ra lỗi khi gửi email khôi phục mật khẩu."
             ) from exc
+
+    def create_teacher_account(
+        self,
+        access_token: str,
+        full_name: str,
+        email: str,
+    ) -> str:
+        """Create a teacher account and send an invitation email."""
+
+        self.verify_admin(access_token)
+
+        full_name = (
+            full_name.strip()
+            if isinstance(full_name, str)
+            else ""
+        )
+        email = (
+            email.strip().lower()
+            if isinstance(email, str)
+            else ""
+        )
+
+        if not full_name:
+            raise AdminServiceError("Vui lòng nhập họ và tên giáo viên.")
+
+        if (
+            not email
+            or "@" not in email
+            or any(char.isspace() for char in email)
+        ):
+            raise AdminServiceError("Địa chỉ email không hợp lệ.")
+
+        headers = {
+            "apikey": self.service_role_key,
+            "Authorization": f"Bearer {self.service_role_key}",
+            "Content-Type": "application/json",
+        }
+
+        # Kiểm tra email đã tồn tại trong hồ sơ ứng dụng.
+        try:
+            existing = (
+                self.db.table("user_profiles")
+                .select("id")
+                .ilike("email", email)
+                .limit(1)
+                .execute()
+            )
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể kiểm tra email tài khoản."
+            ) from exc
+
+        if existing.data:
+            raise AdminServiceError(
+                "Email này đã có tài khoản trong hệ thống."
+            )
+
+        # Gửi lời mời và tạo tài khoản trong Supabase Auth.
+        try:
+            response = httpx.post(
+                f"{self.url}/auth/v1/invite",
+                params={
+                    "redirect_to": (
+                        "https://tracuudiem-thpttanchau.streamlit.app/"
+                    )
+                },
+                headers=headers,
+                json={
+                    "email": email,
+                    "data": {"full_name": full_name},
+                },
+                timeout=self.timeout_seconds,
+            )
+
+            if response.is_error:
+                raise AdminServiceError(
+                    "Không thể tạo tài khoản hoặc gửi lời mời. "
+                    "Email có thể đã được sử dụng."
+                )
+
+            auth_data = response.json()
+            user_id = auth_data.get("id")
+
+            if not user_id and isinstance(auth_data.get("user"), dict):
+                user_id = auth_data["user"].get("id")
+
+            if not user_id:
+                raise AdminServiceError(
+                    "Supabase không trả về ID tài khoản vừa tạo."
+                )
+
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể tạo tài khoản hoặc gửi email mời."
+            ) from exc
+
+        # Tạo hồ sơ giáo viên tương ứng trong user_profiles.
+        try:
+            self.db.table("user_profiles").insert(
+                {
+                    "id": user_id,
+                    "full_name": full_name,
+                    "email": email,
+                    "role": "teacher",
+                    "is_active": True,
+                }
+            ).execute()
+
+        except Exception as exc:
+            # Nếu tạo hồ sơ thất bại, thử xóa tài khoản Auth vừa tạo.
+            try:
+                cleanup_response = httpx.delete(
+                    f"{self.url}/auth/v1/admin/users/{user_id}",
+                    headers=headers,
+                    timeout=self.timeout_seconds,
+                )
+                cleanup_response.raise_for_status()
+            except Exception as cleanup_exc:
+                raise AdminServiceError(
+                    "Tạo tài khoản Auth thành công nhưng không tạo được "
+                    "hồ sơ giáo viên và cũng không thể tự động xóa tài khoản. "
+                    "Cần kiểm tra Supabase Auth và user_profiles."
+                ) from cleanup_exc
+
+            raise AdminServiceError(
+                "Không thể tạo hồ sơ giáo viên. "
+                "Tài khoản Auth vừa tạo đã được hoàn tác."
+            ) from exc
+
+        return str(user_id)

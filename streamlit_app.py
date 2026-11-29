@@ -135,19 +135,28 @@ if "recovery_error" not in st.session_state:
 token_hash = st.query_params.get("token_hash")
 recovery_type = st.query_params.get("type")
 
+
 if (
     token_hash
-    and recovery_type == "recovery"
+    and recovery_type in {"recovery", "invite"}
     and not st.session_state["recovery_mode"]
 ):
     try:
-        with st.spinner("Đang xác minh liên kết khôi phục mật khẩu..."):
+        action_text = (
+            "xác minh lời mời tài khoản..."
+            if recovery_type == "invite"
+            else "xác minh liên kết khôi phục mật khẩu..."
+        )
+
+        with st.spinner(f"Đang {action_text}"):
             recovery_session = auth_service.verify_recovery_token(
-                token_hash
+                token_hash,
+                token_type=recovery_type,
             )
 
         save_auth_session(recovery_session)
         st.session_state["recovery_mode"] = True
+        st.session_state["recovery_type"] = recovery_type
         st.query_params.clear()
 
     except AuthServiceError as exc:
@@ -212,10 +221,18 @@ if st.session_state.get("recovery_mode"):
 
                 clear_auth_session()
                 st.session_state["recovery_mode"] = False
-                st.session_state["auth_notice"] = (
-                    "Đặt lại mật khẩu thành công. "
-                    "Vui lòng đăng nhập bằng mật khẩu mới."
-                )
+                if st.session_state.get("recovery_type") == "invite":
+                    st.session_state["auth_notice"] = (
+                        "Kích hoạt tài khoản thành công. "
+                        "Vui lòng đăng nhập bằng mật khẩu vừa thiết lập."
+                    )
+                else:
+                    st.session_state["auth_notice"] = (
+                        "Đặt lại mật khẩu thành công. "
+                        "Vui lòng đăng nhập bằng mật khẩu mới."
+                    )
+
+                st.session_state.pop("recovery_type", None)
                 st.rerun()
 
             except AuthServiceError as exc:
@@ -307,10 +324,48 @@ if access_token:
 
 if is_admin:
     st.divider()
+
     st.subheader("🔐 QUẢN TRỊ TÀI KHOẢN")
+
+    with st.expander("➕ TẠO TÀI KHOẢN GIÁO VIÊN"):
+        with st.form("create_teacher_account_form"):
+            new_teacher_name = st.text_input(
+                "Họ và tên giáo viên",
+                placeholder="Nhập họ và tên",
+            )
+
+            new_teacher_email = st.text_input(
+                "Địa chỉ email",
+                placeholder="Nhập email của giáo viên",
+            )
+
+            submitted_create_teacher = st.form_submit_button(
+                "Tạo tài khoản và gửi email mời",
+                use_container_width=True,
+            )
+
+        if submitted_create_teacher:
+            try:
+                with st.spinner(
+                    "Đang tạo tài khoản và gửi email mời..."
+                ):
+                    admin_service.create_teacher_account(
+                        access_token,
+                        new_teacher_name,
+                        new_teacher_email,
+                    )
+
+                st.success(
+                    "Đã tạo tài khoản giáo viên và gửi email mời thành công."
+                )
+                st.rerun()
+
+            except AdminServiceError as exc:
+                st.error(str(exc))
 
     try:
         users = admin_service.list_users(access_token)
+
 
         if users:
             st.write(f"**Tổng số tài khoản:** {len(users)}")

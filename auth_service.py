@@ -196,9 +196,17 @@ class SupabaseAuthService:
                 "Không thể kết nối Supabase để gửi email khôi phục."
             ) from exc
 
-    def verify_recovery_token(self, token_hash: str) -> AuthSession:
+
+    def verify_recovery_token(
+        self,
+        token_hash: str,
+        token_type: str = "recovery",
+    ) -> AuthSession:
         if not isinstance(token_hash, str) or not token_hash.strip():
-            raise AuthServiceError("Mã khôi phục mật khẩu không hợp lệ.")
+            raise AuthServiceError("Mã xác thực không hợp lệ.")
+
+        if token_type not in {"recovery", "invite"}:
+            raise AuthServiceError("Loại liên kết xác thực không hợp lệ.")
 
         try:
             response = httpx.post(
@@ -206,15 +214,15 @@ class SupabaseAuthService:
                 headers=self._headers(),
                 json={
                     "token_hash": token_hash.strip(),
-                    "type": "recovery",
+                    "type": token_type,
                 },
                 timeout=self.timeout_seconds,
             )
 
             if response.is_error:
                 raise AuthServiceError(
-                    "Liên kết khôi phục không hợp lệ hoặc đã hết hạn. "
-                    "Vui lòng yêu cầu gửi email mới."
+                    "Liên kết xác thực không hợp lệ hoặc đã hết hạn. "
+                    "Vui lòng yêu cầu gửi liên kết mới."
                 )
 
             return self._parse_session(response.json())
@@ -223,7 +231,7 @@ class SupabaseAuthService:
             raise
         except Exception as exc:
             raise AuthServiceError(
-                "Không thể xác minh liên kết khôi phục mật khẩu."
+                "Không thể xác minh liên kết xác thực với Supabase."
             ) from exc
 
     def update_password(
