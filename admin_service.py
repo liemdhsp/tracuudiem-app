@@ -239,6 +239,67 @@ class AdminService:
 
         return users
 
+    def update_teacher_status(
+        self,
+        access_token: str,
+        target_user_id: str,
+        is_active: bool,
+    ) -> None:
+        """Activate or deactivate a teacher account."""
+
+        actor_id = self.verify_admin(access_token)
+
+        if not isinstance(target_user_id, str) or not target_user_id.strip():
+            raise AdminServiceError(
+                "Tài khoản cần cập nhật không hợp lệ."
+            )
+
+        if not isinstance(is_active, bool):
+            raise AdminServiceError(
+                "Trạng thái tài khoản không hợp lệ."
+            )
+
+        target_user_id = target_user_id.strip()
+
+        if target_user_id == actor_id:
+            raise AdminServiceError(
+                "Không thể thay đổi trạng thái tài khoản đang đăng nhập."
+            )
+
+        try:
+            result = (
+                self.db.table("user_profiles")
+                .select("id, role, is_active")
+                .eq("id", target_user_id)
+                .limit(1)
+                .execute()
+            )
+
+            profiles = result.data or []
+
+            if not profiles:
+                raise AdminServiceError(
+                    "Không tìm thấy tài khoản cần cập nhật."
+                )
+
+            profile = profiles[0]
+
+            if profile.get("role") != "teacher":
+                raise AdminServiceError(
+                    "Chức năng này chỉ áp dụng cho tài khoản giáo viên."
+                )
+
+            self.db.table("user_profiles").update(
+                {"is_active": is_active}
+            ).eq("id", target_user_id).execute()
+
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể cập nhật trạng thái tài khoản giáo viên."
+            ) from exc
+        
     def send_recovery_email(
         self,
         access_token: str,

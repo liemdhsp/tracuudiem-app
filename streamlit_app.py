@@ -396,6 +396,69 @@ if is_admin:
                 use_container_width=True,
                 hide_index=True,
             )
+            
+            st.markdown("### 🔄 Thay đổi trạng thái tài khoản giáo viên")
+            teacher_users = [
+                user for user in users
+                if user.role == "teacher"
+            ]
+
+            if teacher_users:
+                selected_status_user = st.selectbox(
+                    "Chọn giáo viên:",
+                    options=teacher_users,
+                    format_func=lambda user: (
+                        f"{user.full_name or user.email} "
+                        f"({user.email}) - "
+                        f"{'Đang hoạt động' if user.is_active else 'Đã vô hiệu hóa'}"
+                    ),
+                    key="status_target_user",
+                )
+
+                new_status = not selected_status_user.is_active
+
+                status_text = (
+                    "kích hoạt"
+                    if new_status
+                    else "vô hiệu hóa"
+                )
+
+                st.info(
+                    f"Tài khoản được chọn hiện đang "
+                    f"{'hoạt động' if selected_status_user.is_active else 'bị vô hiệu hóa'}. "
+                    f"Thao tác tiếp theo sẽ {status_text} tài khoản này."
+                )
+
+                confirm_status_change = st.checkbox(
+                    f"Tôi xác nhận {status_text} tài khoản "
+                    f"{selected_status_user.email}.",
+                    key="confirm_teacher_status_change",
+                )
+
+                if st.button(
+                    "Cập nhật trạng thái tài khoản",
+                    disabled=not confirm_status_change,
+                    use_container_width=True,
+                ):
+                    try:
+                        with st.spinner("Đang cập nhật trạng thái tài khoản..."):
+                            admin_service.update_teacher_status(
+                                access_token,
+                                selected_status_user.user_id,
+                                new_status,
+                            )
+
+                        st.success(
+                            f"Đã {status_text} tài khoản "
+                            f"{selected_status_user.email} thành công."
+                        )
+
+                        st.rerun()
+
+                    except AdminServiceError as exc:
+                        st.error(str(exc))
+            else:
+                st.info("Chưa có tài khoản giáo viên nào.")
 
             active_users = [
                 user for user in users
