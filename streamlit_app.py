@@ -372,6 +372,118 @@ if is_admin:
             except AdminServiceError as exc:
                 st.error(str(exc))
 
+    # --------------------------------------------------
+    # NHẬP DANH SÁCH GIÁO VIÊN TỪ EXCEL
+    # --------------------------------------------------
+
+    with st.expander("📥 NHẬP DANH SÁCH GIÁO VIÊN TỪ EXCEL"):
+        st.write(
+            "Tải tệp Excel danh sách giáo viên lên để kiểm tra "
+            "thông tin trước khi tạo tài khoản."
+        )
+
+        st.info(
+            "Hệ thống chỉ sử dụng họ tên, email, số điện thoại "
+            "và môn dạy chính. Cột CCCD sẽ không được lưu."
+        )
+
+        uploaded_teacher_file = st.file_uploader(
+            "Chọn tệp Excel danh sách giáo viên",
+            type=["xlsx"],
+            key="teacher_excel_upload",
+        )
+
+        if uploaded_teacher_file is not None:
+            st.caption(
+                "Tệp đã được tải lên. Chưa có tài khoản nào được tạo "
+                "và chưa có email mời nào được gửi."
+            )
+
+            if st.button(
+                "🔍 Kiểm tra danh sách giáo viên",
+                key="validate_teacher_excel",
+                use_container_width=True,
+            ):
+                try:
+                    with st.spinner(
+                        "Đang đọc và kiểm tra danh sách giáo viên..."
+                    ):
+                        uploaded_teacher_file.seek(0)
+
+                        teachers = admin_service.read_teacher_excel(
+                            uploaded_teacher_file
+                        )
+
+                        validation_results = (
+                            admin_service.validate_teacher_list(
+                                access_token,
+                                teachers,
+                            )
+                        )
+
+                    st.session_state["teacher_import_results"] = (
+                        validation_results
+                    )
+
+                    st.success(
+                        "Đã kiểm tra danh sách giáo viên."
+                    )
+
+                except AdminServiceError as exc:
+                    st.error(str(exc))
+        validation_results = st.session_state.get(
+            "teacher_import_results"
+        )
+
+        if validation_results is not None:
+            total = len(validation_results)
+
+            valid_count = sum(
+                1 for item in validation_results
+                if item["is_valid"]
+            )
+
+            invalid_count = total - valid_count
+
+            col1, col2, col3 = st.columns(3)
+
+            col1.metric("Tổng số giáo viên", total)
+            col2.metric("Hợp lệ", valid_count)
+            col3.metric("Không hợp lệ", invalid_count)
+
+            st.markdown("### 📋 Kết quả kiểm tra")
+
+            st.dataframe(
+                [
+                    {
+                        "Dòng Excel": item["row_number"],
+                        "Họ và tên": item["full_name"],
+                        "Email": item["email"],
+                        "Số điện thoại": item["phone_number"],
+                        "Môn dạy chính": item["main_subject"],
+                        "Trạng thái": (
+                            "Hợp lệ"
+                            if item["is_valid"]
+                            else "Không hợp lệ"
+                        ),
+                        "Lý do": "; ".join(item["errors"]),
+                    }
+                    for item in validation_results
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            if invalid_count:
+                st.warning(
+                    f"Có {invalid_count} giáo viên cần kiểm tra "
+                    "hoặc chỉnh sửa dữ liệu Excel."
+                )
+            else:
+                st.success(
+                    "Tất cả giáo viên đều có dữ liệu hợp lệ. "
+                    "Chưa có tài khoản nào được tạo."
+                )
     try:
         users = admin_service.list_users(access_token)
 

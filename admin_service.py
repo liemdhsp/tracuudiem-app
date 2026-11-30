@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import httpx
+import openpyxl
 
 from dataclasses import dataclass
 from typing import Any, Mapping
@@ -241,6 +242,57 @@ class AdminService:
 
         return users
 
+    def get_auth_user_emails(self) -> set[str]:
+        """Return all email addresses registered in Supabase Auth."""
+
+        headers = {
+            "apikey": self.service_role_key,
+            "Authorization": f"Bearer {self.service_role_key}",
+            "Content-Type": "application/json",
+        }
+
+        emails: set[str] = set()
+        page = 1
+        per_page = 1000
+
+        try:
+            while True:
+                response = httpx.get(
+                    f"{self.url}/auth/v1/admin/users",
+                    headers=headers,
+                    params={
+                        "page": page,
+                        "per_page": per_page,
+                    },
+                    timeout=self.timeout_seconds,
+                )
+                response.raise_for_status()
+
+                data = response.json()
+                auth_users = (
+                    data.get("users", [])
+                    if isinstance(data, dict)
+                    else []
+                )
+
+                for user in auth_users:
+                    email = str(user.get("email") or "").strip().lower()
+
+                    if email:
+                        emails.add(email)
+
+                if len(auth_users) < per_page:
+                    break
+
+                page += 1
+
+            return emails
+
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể kiểm tra danh sách tài khoản Supabase Auth."
+            ) from exc
+        
     def update_teacher_status(
         self,
         access_token: str,
@@ -320,6 +372,7 @@ class AdminService:
             if isinstance(target_user_id, str)
             else ""
         )
+
         full_name = (
             full_name.strip()
             if isinstance(full_name, str)
@@ -330,11 +383,24 @@ class AdminService:
             if isinstance(email, str)
             else ""
         )
+
+        # Chuẩn hóa và kiểm tra số điện thoại.
         phone_number = (
-            phone_number.strip()
+            "".join(
+                char for char in phone_number
+                if char.isdigit()
+            )
             if isinstance(phone_number, str)
             else ""
         )
+
+        if phone_number and (
+            len(phone_number) != 10
+            or not phone_number.startswith("0")
+        ):
+            raise AdminServiceError(
+                "Số điện thoại phải có 10 chữ số và bắt đầu bằng số 0."
+            )
 
         if not target_user_id:
             raise AdminServiceError("Tài khoản giáo viên không hợp lệ.")
@@ -535,6 +601,8 @@ class AdminService:
         access_token: str,
         full_name: str,
         email: str,
+        phone_number: str | None = None,
+        main_subject_id: str | None = None,
     ) -> str:
         """Create a teacher account and send an invitation email."""
 
@@ -550,6 +618,24 @@ class AdminService:
             if isinstance(email, str)
             else ""
         )
+
+        # Chuẩn hóa và kiểm tra số điện thoại.
+        phone_number = (
+            "".join(
+                char for char in phone_number
+                if char.isdigit()
+            )
+            if isinstance(phone_number, str)
+            else ""
+        )
+
+        if phone_number and (
+            len(phone_number) != 10
+            or not phone_number.startswith("0")
+        ):
+            raise AdminServiceError(
+                "Số điện thoại phải có 10 chữ số và bắt đầu bằng số 0."
+            )
 
         if not full_name:
             raise AdminServiceError("Vui lòng nhập họ và tên giáo viên.")
@@ -634,6 +720,9 @@ class AdminService:
                     "id": user_id,
                     "full_name": full_name,
                     "email": email,
+                    "phone_number": phone_number or None,
+                    "main_subject_id": main_subject_id or None,
+                    "role": "teacher",
                     "role": "teacher",
                     "is_active": True,
                 }
@@ -661,3 +750,316 @@ class AdminService:
             ) from exc
 
         return str(user_id)
+    
+    def read_teacher_excel(
+        self,
+        uploaded_file,
+    ) -> list[dict[str, str]]:
+        """Read teacher data from an Excel file."""
+
+        workbook = None
+
+        try:
+            workbook = openpyxl.load_workbook(
+                uploaded_file,
+                read_only=True,
+                data_only=True,
+            )
+
+            worksheet = workbook.active
+            teachers = []
+
+            for row_number, row in enumerate(
+                worksheet.iter_rows(
+                    min_row=2,
+                    values_only=True,
+                ),
+                start=2,
+            ):
+                if not row or not any(
+                    value is not None for value in row
+                ):
+                    continue
+
+                if len(row) < 5:
+                    teachers.append(
+                        {
+                            "row_number": str(row_number),
+                            "full_name": "",
+                            "email": "",
+                            "phone_number": "",
+                            "main_subject": "",
+                        }
+                    )
+                    continue
+
+                _, full_name, email, phone_number, main_subject = row[:5]
+
+                if not any(
+                    value is not None
+                    for value in (
+                        full_name,
+                        email,
+                        phone_number,
+                        main_subject,
+                    )
+                ):
+                    continue
+
+                # Chuẩn hóa số điện thoại, không đọc hoặc lưu CCCD.
+                if phone_number is None:
+                    phone_text = ""
+                elif isinstance(phone_number, (int, float)):
+                    phone_text = str(int(phone_number))
+                else:
+                    phone_text = str(phone_number).strip()
+
+                teachers.append(
+                    {
+                        "row_number": str(row_number),
+                        "full_name": str(full_name or "").strip(),
+                        "email": str(email or "").strip().lower(),
+                        "phone_number": phone_text,
+                        "main_subject": str(main_subject or "").strip(),
+                    }
+                )
+
+            return teachers
+
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể đọc tệp Excel danh sách giáo viên."
+            ) from exc
+
+        finally:
+            if workbook is not None:
+                workbook.close()
+        
+    def get_active_subjects(self) -> dict[str, dict[str, str]]:
+        """Return active subjects indexed by normalized subject name."""
+
+        try:
+            response = (
+                self.db.table("subjects")
+                .select("id, subject_code, subject_name")
+                .eq("is_active", True)
+                .execute()
+            )
+
+            subjects = {}
+
+            for subject in response.data or []:
+                subject_name = str(
+                    subject.get("subject_name") or ""
+                ).strip().casefold()
+
+                if subject_name:
+                    subjects[subject_name] = {
+                        "id": str(subject["id"]),
+                        "subject_code": str(subject["subject_code"]),
+                        "subject_name": str(subject["subject_name"]),
+                    }
+
+            return subjects
+
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể tải danh sách môn học."
+            ) from exc
+        
+    @staticmethod
+    def normalize_subject_name(subject_name: str) -> str:
+        """Normalize subject names for matching."""
+
+        return " ".join(
+            str(subject_name or "")
+            .strip()
+            .casefold()
+            .split()
+        )
+    
+    @staticmethod
+    def get_subject_aliases() -> dict[str, str]:
+        """Map normalized Excel subject names to Supabase subject codes."""
+
+        aliases = {
+            "ngữ văn": "NGUVAN",
+            "văn": "NGUVAN",
+            "toán": "TOAN",
+            "tiếng anh": "TIENGANH",
+            "anh": "TIENGANH",
+            "lịch sử": "LICHSU",
+            "địa lí": "DIALI",
+            "địa lý": "DIALI",
+            "giáo dục kinh tế và pháp luật": "GDKTPL",
+            "gdktpl": "GDKTPL",
+            "giáo dục quốc phòng và an ninh": "GDQPAN",
+            "gdqp-an": "GDQPAN",
+            "giáo dục thể chất": "GDTC",
+            "gd thể chất": "GDTC",
+            "hoạt động trải nghiệm, hướng nghiệp": "HDTN",
+            "hđtn": "HDTN",
+            "giáo dục địa phương": "GDDP",
+            "gddp": "GDDP",
+            "vật lí": "VATLI",
+            "vật lý": "VATLI",
+            "hóa học": "HOAHOC",
+            "sinh học": "SINHHOC",
+            "tin học": "TINHOC",
+            "công nghệ": "CONGNGHE",
+        }
+
+        return {
+            AdminService.normalize_subject_name(name): code
+            for name, code in aliases.items()
+        }
+    
+    def validate_teacher_list(
+        self,
+        access_token: str,
+        teachers: list[dict[str, str]],
+    ) -> list[dict[str, Any]]:
+        """Validate teacher records without creating accounts."""
+
+        self.verify_admin(access_token)
+
+        if not isinstance(teachers, list) or not teachers:
+            raise AdminServiceError(
+                "Danh sách giáo viên không có dữ liệu."
+            )
+
+        # Lấy email đã tồn tại trong hồ sơ ứng dụng và Supabase Auth.
+        try:
+            profile_response = (
+                self.db.table("user_profiles")
+                .select("email")
+                .execute()
+            )
+
+            profile_emails = {
+                str(row.get("email") or "").strip().lower()
+                for row in profile_response.data or []
+                if row.get("email")
+            }
+
+            auth_emails = self.get_auth_user_emails()
+
+            existing_emails = profile_emails | auth_emails
+
+            active_subjects = self.get_active_subjects()
+
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể tải dữ liệu để kiểm tra danh sách giáo viên."
+            ) from exc
+
+        aliases = self.get_subject_aliases()
+
+        # Chuẩn hóa email và xác định các email trùng trong Excel.
+        email_rows: dict[str, list[int]] = {}
+
+        for index, teacher in enumerate(teachers):
+            email = str(teacher.get("email") or "").strip().lower()
+
+            if email:
+                email_rows.setdefault(email, []).append(index)
+
+        results = []
+
+        for index, teacher in enumerate(teachers):
+            errors = []
+
+            full_name = str(
+                teacher.get("full_name") or ""
+            ).strip()
+
+            email = str(
+                teacher.get("email") or ""
+            ).strip().lower()
+
+            phone_number = "".join(
+                char for char in str(
+                    teacher.get("phone_number") or ""
+                )
+                if char.isdigit()
+            )
+
+            main_subject = self.normalize_subject_name(
+                teacher.get("main_subject") or ""
+            )
+
+            # Kiểm tra họ tên.
+            if not full_name:
+                errors.append("Chưa có họ và tên.")
+
+            # Kiểm tra email.
+            if (
+                not email
+                or "@" not in email
+                or "." not in email.rsplit("@", 1)[-1]
+                or any(char.isspace() for char in email)
+            ):
+                errors.append("Email không hợp lệ.")
+            else:
+                if len(email_rows.get(email, [])) > 1:
+                    errors.append("Email bị trùng trong tệp Excel.")
+
+                if email in existing_emails:
+                    errors.append(
+                        "Email đã tồn tại trong hệ thống hoặc Supabase Auth."
+                    )
+
+            # Chuẩn hóa số điện thoại bị mất số 0 đầu trong Excel.
+            if len(phone_number) == 9:
+                phone_number = "0" + phone_number
+
+            if (
+                len(phone_number) != 10
+                or not phone_number.startswith("0")
+            ):
+                errors.append(
+                    "Số điện thoại phải có 10 chữ số và bắt đầu bằng số 0."
+                )
+
+            # Kiểm tra môn dạy chính.
+            subject_code = aliases.get(main_subject)
+
+            subject = next(
+                (
+                    item
+                    for item in active_subjects.values()
+                    if item["subject_code"] == subject_code
+                ),
+                None,
+            )
+
+            if not subject:
+                errors.append(
+                    "Môn dạy chính không hợp lệ hoặc không còn hoạt động."
+                )
+
+            results.append(
+                {
+                    "row_number": int(teacher.get("row_number") or index + 2),
+                    "full_name": full_name,
+                    "email": email,
+                    "phone_number": phone_number,
+                    "main_subject": (
+                        subject["subject_name"]
+                        if subject
+                        else str(teacher.get("main_subject") or "").strip()
+                    ),
+                    "main_subject_id": (
+                        subject["id"] if subject else None
+                    ),
+                    "subject_code": (
+                        subject["subject_code"] if subject else None
+                    ),
+                    "errors": errors,
+                    "is_valid": len(errors) == 0,
+                }
+            )
+
+        return results
