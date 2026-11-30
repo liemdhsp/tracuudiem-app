@@ -484,6 +484,34 @@ if is_admin:
                     "Tất cả giáo viên đều có dữ liệu hợp lệ. "
                     "Chưa có tài khoản nào được tạo."
                 )
+                st.markdown("### 👥 XEM TRƯỚC DANH SÁCH GIÁO VIÊN")
+                st.info(
+                    "Danh sách dưới đây chỉ dùng để xem trước. "
+                    "Chưa có tài khoản nào được tạo và chưa gửi email mời."
+                )
+
+                preview_data = [
+                    {
+                        "STT": index + 1,
+                        "Họ và tên": item["full_name"],
+                        "Email": item["email"],
+                        "Số điện thoại": item["phone_number"],
+                        "Môn dạy chính": item["main_subject"],
+                    }
+                    for index, item in enumerate(validation_results)
+                    if item["is_valid"]
+                ]
+
+                st.dataframe(
+                    preview_data,
+                    use_container_width=True,
+                    hide_index=True,
+                    height=500,
+                )
+
+                st.caption(
+                    f"Tổng cộng {len(preview_data)} giáo viên trong danh sách xem trước."
+                )
     try:
         users = admin_service.list_users(access_token)
 
