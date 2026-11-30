@@ -22,6 +22,7 @@ class ManagedUser:
     user_id: str
     full_name: str
     email: str
+    phone_number: str
     role: str
     is_active: bool
 
@@ -210,7 +211,7 @@ class AdminService:
         try:
             response = (
                 self.db.table("user_profiles")
-                .select("id, full_name, email, role, is_active")
+                .select("id, full_name, email, phone_number, role, is_active")
                 .order("full_name")
                 .execute()
             )
@@ -232,6 +233,7 @@ class AdminService:
                     user_id=str(row.get("id") or ""),
                     full_name=str(row.get("full_name") or ""),
                     email=email,
+                    phone_number=str(row.get("phone_number") or ""),
                     role=str(row.get("role") or ""),
                     is_active=row.get("is_active") is True,
                 )
@@ -299,7 +301,172 @@ class AdminService:
             raise AdminServiceError(
                 "Không thể cập nhật trạng thái tài khoản giáo viên."
             ) from exc
+
+    def update_teacher_info(
+        self,
+        access_token: str,
+        target_user_id: str,
+        full_name: str,
+        email: str,
+        phone_number: str,
+    ) -> None:
         
+        """Update a teacher's profile and Auth email."""
+
+        actor_id = self.verify_admin(access_token)
+
+        target_user_id = (
+            target_user_id.strip()
+            if isinstance(target_user_id, str)
+            else ""
+        )
+        full_name = (
+            full_name.strip()
+            if isinstance(full_name, str)
+            else ""
+        )
+        email = (
+            email.strip().lower()
+            if isinstance(email, str)
+            else ""
+        )
+        phone_number = (
+            phone_number.strip()
+            if isinstance(phone_number, str)
+            else ""
+        )
+
+        if not target_user_id:
+            raise AdminServiceError("Tài khoản giáo viên không hợp lệ.")
+
+        if not full_name:
+            raise AdminServiceError("Vui lòng nhập họ và tên giáo viên.")
+
+        if (
+            not email
+            or "@" not in email
+            or any(char.isspace() for char in email)
+        ):
+            raise AdminServiceError("Địa chỉ email không hợp lệ.")
+
+        try:
+            target_response = (
+                self.db.table("user_profiles")
+                .select("id, full_name, email, role, phone_number")
+                .eq("id", target_user_id)
+                .limit(1)
+                .execute()
+            )
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể kiểm tra tài khoản giáo viên."
+            ) from exc
+
+        if not target_response.data:
+            raise AdminServiceError("Không tìm thấy tài khoản giáo viên.")
+
+        target = target_response.data[0]
+
+        if target.get("role") != "teacher":
+            raise AdminServiceError(
+                "Chỉ được chỉnh sửa tài khoản giáo viên."
+            )
+
+        old_email = str(target.get("email") or "").strip().lower()
+
+        try:
+            existing = (
+                self.db.table("user_profiles")
+                .select("id")
+                .ilike("email", email)
+                .neq("id", target_user_id)
+                .limit(1)
+                .execute()
+            )
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể kiểm tra email tài khoản."
+            ) from exc
+
+        if existing.data:
+            raise AdminServiceError(
+                "Email này đã được sử dụng bởi tài khoản khác."
+            )
+
+        headers = {
+            "apikey": self.service_role_key,
+            "Authorization": f"Bearer {self.service_role_key}",
+            "Content-Type": "application/json",
+        }
+
+        email_changed = email != old_email
+
+        # Cập nhật email trong Supabase Auth trước.
+        if email_changed:
+            try:
+                response = httpx.put(
+                    f"{self.url}/auth/v1/admin/users/{target_user_id}",
+                    headers=headers,
+                    json={
+                        "email": email,
+                        "email_confirm": True,
+                    },
+                    timeout=self.timeout_seconds,
+                )
+
+                if response.is_error:
+                    raise AdminServiceError(
+                        "Không thể cập nhật email trong Supabase Auth. "
+                        "Email có thể đã được sử dụng."
+                    )
+
+            except AdminServiceError:
+                raise
+            except Exception as exc:
+                raise AdminServiceError(
+                    "Không thể kết nối Supabase Auth để cập nhật email."
+                ) from exc
+
+        # Cập nhật hồ sơ ứng dụng.
+        try:
+            (
+                self.db.table("user_profiles")
+                .update(
+                    {
+                        "full_name": full_name,
+                        "email": email,
+                        "phone_number": phone_number or None,
+                    }
+                )
+                .eq("id", target_user_id)
+                .execute()
+            )
+
+        except Exception as exc:
+            # Nếu cập nhật hồ sơ thất bại, thử khôi phục email Auth.
+            if email_changed:
+                try:
+                    rollback_response = httpx.put(
+                        f"{self.url}/auth/v1/admin/users/{target_user_id}",
+                        headers=headers,
+                        json={
+                            "email": old_email,
+                            "email_confirm": True,
+                        },
+                        timeout=self.timeout_seconds,
+                    )
+                    rollback_response.raise_for_status()
+                except Exception as rollback_exc:
+                    raise AdminServiceError(
+                        "Không cập nhật được hồ sơ giáo viên và không thể "
+                        "khôi phục email trong Supabase Auth. "
+                        "Cần kiểm tra lại hai hệ thống."
+                    ) from rollback_exc
+
+            raise AdminServiceError(
+                "Không thể cập nhật hồ sơ giáo viên."
+            ) from exc
+
     def send_recovery_email(
         self,
         access_token: str,

@@ -384,6 +384,7 @@ if is_admin:
                     {
                         "Họ và tên": user.full_name,
                         "Email": user.email,
+                        "Số điện thoại": user.phone_number,
                         "Vai trò": user.role,
                         "Trạng thái": (
                             "Đang hoạt động"
@@ -460,7 +461,69 @@ if is_admin:
             else:
                 st.info("Chưa có tài khoản giáo viên nào.")
 
-            active_users = [
+            # --------------------------------------------------
+            # CHỈNH SỬA THÔNG TIN GIÁO VIÊN
+            # --------------------------------------------------
+
+            st.markdown("### ✏️ Chỉnh sửa thông tin giáo viên")
+            
+            if st.session_state.get("teacher_info_updated"):
+                st.success(
+                    st.session_state.pop("teacher_info_updated")
+                )
+
+            if teacher_users:
+                selected_edit_user = st.selectbox(
+                    "Chọn giáo viên cần chỉnh sửa:",
+                    options=teacher_users,
+                    format_func=lambda user: (
+                        f"{user.full_name or user.email} ({user.email})"
+                    ),
+                    key="edit_target_user",
+                )
+
+                with st.form("edit_teacher_info_form"):
+                    edit_full_name = st.text_input(
+                        "Họ và tên:",
+                        value=selected_edit_user.full_name,
+                    )
+
+                    edit_email = st.text_input(
+                        "Email:",
+                        value=selected_edit_user.email,
+                    )
+
+                    edit_phone_number = st.text_input(
+                        "Số điện thoại:",
+                        value=selected_edit_user.phone_number,
+                    )
+
+                    submitted_edit = st.form_submit_button(
+                        "💾 Lưu thông tin giáo viên",
+                        use_container_width=True,
+                    )
+
+                if submitted_edit:
+                    try:
+                        with st.spinner("Đang cập nhật thông tin giáo viên..."):
+                            admin_service.update_teacher_info(
+                                access_token,
+                                selected_edit_user.user_id,
+                                edit_full_name,
+                                edit_email,
+                                edit_phone_number,
+                            )
+
+                        st.session_state["teacher_info_updated"] = (
+                            "Đã cập nhật thông tin giáo viên thành công."
+                        )
+
+                        st.rerun()
+
+                    except AdminServiceError as exc:
+                        st.error(str(exc))
+
+            active_users = [            
                 user for user in users
                 if user.is_active
             ]
