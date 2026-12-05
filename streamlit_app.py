@@ -336,47 +336,106 @@ if is_admin:
 
     st.subheader("🔐 QUẢN TRỊ TÀI KHOẢN")
 
+
     with st.expander("➕ TẠO TÀI KHOẢN GIÁO VIÊN"):
-        with st.form("create_teacher_account_form"):
-            new_teacher_name = st.text_input(
-                "Họ và tên giáo viên",
-                placeholder="Nhập họ và tên",
+        try:
+            active_subjects = admin_service.get_active_subjects()
+
+            subject_options = sorted(
+                [
+                    subject["subject_name"]
+                    for subject in active_subjects.values()
+                ],
+                key=str.casefold,
             )
 
-            new_teacher_email = st.text_input(
-                "Địa chỉ email",
-                placeholder="Nhập email của giáo viên",
+        except AdminServiceError as exc:
+            active_subjects = {}
+            subject_options = []
+            st.error(
+                f"Không thể tải danh sách môn học: {exc}"
             )
 
-            submitted_create_teacher = st.form_submit_button(
-                "Tạo tài khoản và gửi email mời",
-                use_container_width=True,
+        if not subject_options:
+            st.warning(
+                "Không có môn học đang hoạt động. "
+                "Không thể tạo tài khoản giáo viên."
             )
+        else:
+            subject_id_by_name = {
+                subject["subject_name"]: subject["id"]
+                for subject in active_subjects.values()
+            }
 
-        if submitted_create_teacher:
-            try:
-                with st.spinner(
-                    "Đang tạo tài khoản và gửi email mời..."
-                ):
-                    admin_service.create_teacher_account(
-                        access_token,
-                        new_teacher_name,
-                        new_teacher_email,
-                    )
-
-                st.success(
-                    "Đã tạo tài khoản giáo viên và gửi email mời thành công."
+            with st.form("create_teacher_account_form"):
+                new_teacher_name = st.text_input(
+                    "Họ và tên giáo viên",
+                    placeholder="Nhập họ và tên",
                 )
-                st.rerun()
 
-            except AdminServiceError as exc:
-                st.error(str(exc))
+                new_teacher_email = st.text_input(
+                    "Địa chỉ email",
+                    placeholder="Nhập email của giáo viên",
+                )
+
+                new_teacher_phone = st.text_input(
+                    "Số điện thoại",
+                    placeholder="Nhập số điện thoại (không bắt buộc)",
+                )
+
+                selected_subject_name = st.selectbox(
+                    "Môn giảng dạy chính",
+                    options=subject_options,
+                    index=None,
+                    placeholder="Chọn môn giảng dạy chính",
+                )
+
+                submitted_create_teacher = st.form_submit_button(
+                    "Tạo tài khoản và gửi email mời",
+                    use_container_width=True,
+                )
+
+            if submitted_create_teacher:
+                if not selected_subject_name:
+                    st.error("Vui lòng chọn môn giảng dạy chính.")
+                else:
+                    try:
+                        with st.spinner(
+                            "Đang tạo tài khoản và gửi email mời..."
+                        ):
+                            admin_service.create_teacher_account(
+                                access_token,
+                                new_teacher_name,
+                                new_teacher_email,
+                                phone_number=new_teacher_phone,
+                                main_subject_id=subject_id_by_name[
+                                    selected_subject_name
+                                ],
+                            )
+
+                        st.success(
+                            "Đã tạo tài khoản giáo viên và gửi email mời thành công."
+                        )
+                        st.rerun()
+
+                    except AdminServiceError as exc:
+                        st.error(str(exc))
 
     # --------------------------------------------------
     # NHẬP DANH SÁCH GIÁO VIÊN TỪ EXCEL
     # --------------------------------------------------
 
     with st.expander("📥 NHẬP DANH SÁCH GIÁO VIÊN TỪ EXCEL"):
+        if "teacher_import_confirmed" not in st.session_state:
+            st.session_state["teacher_import_confirmed"] = False
+
+        if "teacher_import_execution_results" not in st.session_state:
+            st.session_state["teacher_import_execution_results"] = None
+        if "teacher_import_execute_requested" not in st.session_state:
+            st.session_state["teacher_import_execute_requested"] = False
+
+        if "teacher_import_results" not in st.session_state:
+            st.session_state["teacher_import_results"] = None
         st.write(
             "Tải tệp Excel danh sách giáo viên lên để kiểm tra "
             "thông tin trước khi tạo tài khoản."
@@ -394,6 +453,32 @@ if is_admin:
         )
 
         if uploaded_teacher_file is not None:
+            import hashlib
+
+            current_file_hash = hashlib.sha256(
+                uploaded_teacher_file.getvalue()
+            ).hexdigest()
+
+            previous_file_hash = st.session_state.get(
+                "teacher_import_file_hash"
+            )
+
+            if current_file_hash != previous_file_hash:
+                st.session_state["teacher_import_file_hash"] = current_file_hash
+                st.session_state["teacher_import_confirmed"] = False
+                st.session_state["teacher_import_results"] = None
+                st.session_state["teacher_import_execution_results"] = None
+                st.session_state["teacher_import_execute_requested"] = False
+                st.session_state.pop(
+                    "teacher_import_selected_batch_id",
+                    None,
+                )
+                st.session_state.pop(
+                    "teacher_import_last_selected_batch_id",
+                    None,
+                )
+
+        if uploaded_teacher_file is not None:
             st.caption(
                 "Tệp đã được tải lên. Chưa có tài khoản nào được tạo "
                 "và chưa có email mời nào được gửi."
@@ -404,6 +489,17 @@ if is_admin:
                 key="validate_teacher_excel",
                 use_container_width=True,
             ):
+                st.session_state["teacher_import_confirmed"] = False
+                st.session_state["teacher_import_execution_results"] = None
+                st.session_state["teacher_import_results"] = None
+                st.session_state.pop(
+                    "teacher_import_selected_batch_id",
+                    None,
+                )
+                st.session_state.pop(
+                    "teacher_import_last_selected_batch_id",
+                    None,
+                )
                 try:
                     with st.spinner(
                         "Đang đọc và kiểm tra danh sách giáo viên..."
@@ -445,6 +541,34 @@ if is_admin:
 
             invalid_count = total - valid_count
 
+
+            # Tính mã SHA-256 từ dữ liệu giáo viên đã chuẩn hóa.
+            import_hash = None
+            matching_batches = []
+            batch_lookup_ok = False
+
+            if total > 0 and invalid_count == 0:
+                try:
+                    import_hash = (
+                        admin_service.calculate_teacher_import_hash(
+                            validation_results
+                        )
+                    )
+
+                    # Tìm các đợt nhập đã lưu trên Supabase.
+                    matching_batches = (
+                        admin_service.list_teacher_invitation_batches(
+                            access_token,
+                            import_hash,
+                        )
+                    )
+                    batch_lookup_ok = True
+
+                except AdminServiceError as exc:
+                    st.error(
+                        f"Không thể tìm các đợt nhập đã lưu: {exc}"
+                    )
+
             col1, col2, col3 = st.columns(3)
 
             col1.metric("Tổng số giáo viên", total)
@@ -473,22 +597,24 @@ if is_admin:
                 use_container_width=True,
                 hide_index=True,
             )
-
             if invalid_count:
                 st.warning(
                     f"Có {invalid_count} giáo viên cần kiểm tra "
                     "hoặc chỉnh sửa dữ liệu Excel."
                 )
+
+            elif not batch_lookup_ok or not import_hash:
+                st.error(
+                    "Không thể xác định các đợt nhập đã lưu. "
+                    "Chưa cho phép tạo tài khoản để tránh tạo đợt trùng."
+                )
+
             else:
                 st.success(
-                    "Tất cả giáo viên đều có dữ liệu hợp lệ. "
-                    "Chưa có tài khoản nào được tạo."
+                    "Tất cả giáo viên đều có dữ liệu hợp lệ."
                 )
+
                 st.markdown("### 👥 XEM TRƯỚC DANH SÁCH GIÁO VIÊN")
-                st.info(
-                    "Danh sách dưới đây chỉ dùng để xem trước. "
-                    "Chưa có tài khoản nào được tạo và chưa gửi email mời."
-                )
 
                 preview_data = [
                     {
@@ -509,9 +635,362 @@ if is_admin:
                     height=500,
                 )
 
-                st.caption(
-                    f"Tổng cộng {len(preview_data)} giáo viên trong danh sách xem trước."
+                # Tạo danh sách các đợt nhập đã lưu.
+                batch_by_id = {
+                    str(batch["id"]): batch
+                    for batch in matching_batches
+                    if batch.get("id")
+                }
+
+                if batch_by_id:
+                    batch_options = (
+                        ["__select__", "__new__"]
+                        + list(batch_by_id.keys())
+                    )
+                else:
+                    batch_options = ["__new__"]
+
+                def format_batch_option(batch_id):
+                    if batch_id == "__select__":
+                        return "— Chọn đợt nhập cần xử lý —"
+
+                    if batch_id == "__new__":
+                        return "➕ TẠO ĐỢT NHẬP MỚI"
+
+                    batch = batch_by_id[batch_id]
+
+                    return (
+                        f"{batch.get('status', 'unknown')} | "
+                        f"{batch.get('created_at', '')} | "
+                        f"{batch_id}"
+                    )
+
+                st.markdown("### 📁 CHỌN ĐỢT NHẬP")
+
+                selected_batch_id = st.selectbox(
+                    "Đợt nhập giáo viên",
+                    options=batch_options,
+                    index=0,
+                    format_func=format_batch_option,
+                    key="teacher_import_selected_batch_id",
                 )
+
+                # Khi thay đổi đợt, phải xác nhận lại.
+                previous_selection = st.session_state.get(
+                    "teacher_import_last_selected_batch_id"
+                )
+
+                if previous_selection != selected_batch_id:
+                    st.session_state[
+                        "teacher_import_confirmed"
+                    ] = False
+
+                    st.session_state[
+                        "teacher_import_execute_requested"
+                    ] = False
+
+                    st.session_state[
+                        "teacher_import_execution_results"
+                    ] = None
+
+                    st.session_state[
+                        "teacher_import_last_selected_batch_id"
+                    ] = selected_batch_id
+
+                selected_batch_status = None
+                selected_batch_loaded = True
+                persisted_results = None
+
+                # Đọc thông tin đợt cũ từ Supabase.
+                if selected_batch_id not in (
+                    "__select__",
+                    "__new__",
+                ):
+                    try:
+                        persisted = (
+                            admin_service.get_teacher_invitation_batch(
+                                access_token,
+                                selected_batch_id,
+                            )
+                        )
+
+                        batch_info = persisted["batch"]
+                        persisted_requests = persisted["requests"]
+
+                        selected_batch_status = str(
+                            batch_info.get("status") or ""
+                        )
+
+                        st.info(
+                            f"Mã đợt: {selected_batch_id}\n\n"
+                            f"Trạng thái: {selected_batch_status}\n\n"
+                            f"Tổng số dòng: "
+                            f"{batch_info.get('total_rows', 0)}"
+                        )
+
+                        request_map = {}
+
+                        for request in persisted_requests:
+                            try:
+                                key = (
+                                    int(request.get("row_number")),
+                                    str(
+                                        request.get("email") or ""
+                                    ).strip().lower(),
+                                )
+                            except (TypeError, ValueError):
+                                continue
+
+                            request_map[key] = request
+
+                        # Hiển thị trạng thái đã lưu của từng yêu cầu.
+                        st.markdown("#### Trạng thái yêu cầu đã lưu")
+
+                        st.dataframe(
+                            [
+                                {
+                                    "Dòng Excel": request.get(
+                                        "row_number"
+                                    ),
+                                    "Email": request.get("email"),
+                                    "Trạng thái": request.get("status"),
+                                    "Số lần xử lý": request.get(
+                                        "attempt_count"
+                                    ),
+                                    "Lỗi gần nhất": request.get(
+                                        "last_error"
+                                    ),
+                                }
+                                for request in persisted_requests
+                            ],
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+
+                        if selected_batch_status == "completed":
+                            persisted_results = []
+
+                            for teacher in validation_results:
+                                if not teacher.get("is_valid"):
+                                    continue
+
+                                key = (
+                                    int(teacher["row_number"]),
+                                    str(teacher["email"]).strip().lower(),
+                                )
+
+                                request = request_map.get(key)
+
+                                if request is None:
+                                    result_status = "skipped"
+                                    user_id = None
+                                    message = (
+                                        "Không tìm thấy yêu cầu trong "
+                                        "đợt nhập đã lưu."
+                                    )
+
+                                elif (
+                                    request.get("status") == "completed"
+                                    and request.get("auth_user_id")
+                                ):
+                                    result_status = "success"
+                                    user_id = request["auth_user_id"]
+                                    message = (
+                                        "Đã hoàn tất trước đó. "
+                                        "Không gửi lại email mời."
+                                    )
+
+                                elif request.get("status") == "failed":
+                                    result_status = "failed"
+                                    user_id = request.get("auth_user_id")
+                                    message = (
+                                        request.get("last_error")
+                                        or "Yêu cầu đã thất bại."
+                                    )
+
+                                else:
+                                    result_status = "skipped"
+                                    user_id = request.get("auth_user_id")
+                                    message = (
+                                        "Đợt được đánh dấu completed nhưng "
+                                        "yêu cầu cần được kiểm tra thủ công. "
+                                        "Không gửi lại email."
+                                    )
+
+                                persisted_results.append(
+                                    {
+                                        "row_number": teacher["row_number"],
+                                        "full_name": teacher["full_name"],
+                                        "email": teacher["email"],
+                                        "status": result_status,
+                                        "user_id": user_id,
+                                        "message": message,
+                                    }
+                                )
+
+                    except AdminServiceError as exc:
+                        selected_batch_loaded = False
+                        st.error(
+                            f"Không thể đọc đợt nhập đã chọn: {exc}"
+                        )
+
+                # Không cho phép xử lý lại đợt completed.
+                if selected_batch_status == "completed":
+                    st.success(
+                        "Đợt nhập này đã hoàn tất. "
+                        "Hệ thống chỉ hiển thị kết quả đã lưu, "
+                        "không tạo lại tài khoản và không gửi lại email."
+                    )
+
+                    st.session_state[
+                        "teacher_import_execute_requested"
+                    ] = False
+
+                    results_to_display = persisted_results
+
+                elif selected_batch_id == "__select__":
+                    st.info(
+                        "Vui lòng chọn một đợt nhập cũ hoặc chọn "
+                        "TẠO ĐỢT NHẬP MỚI."
+                    )
+
+                    results_to_display = None
+
+                elif not selected_batch_loaded:
+                    results_to_display = None
+
+                else:
+                    results_to_display = st.session_state.get(
+                        "teacher_import_execution_results"
+                    )
+
+                    if results_to_display is None:
+                        st.warning(
+                            "Khi xác nhận, hệ thống sẽ xử lý các yêu cầu "
+                            "của đợt nhập đã chọn. Các yêu cầu đã hoàn tất "
+                            "sẽ không được gửi lại email."
+                        )
+
+                        st.checkbox(
+                            "Tôi đã kiểm tra danh sách và đồng ý "
+                            "tạo hoặc tiếp tục xử lý tài khoản, "
+                            "gửi email mời cho các yêu cầu cần xử lý.",
+                            key="teacher_import_confirmed",
+                        )
+
+                        if st.button(
+                            "🚀 XÁC NHẬN TÀI KHOẢN VÀ GỬI EMAIL MỜI",
+                            key="execute_teacher_bulk_import",
+                            type="primary",
+                            use_container_width=True,
+                            disabled=not st.session_state[
+                                "teacher_import_confirmed"
+                            ],
+                        ):
+                            st.session_state[
+                                "teacher_import_execute_requested"
+                            ] = True
+                            st.rerun()
+
+                        if st.session_state.get(
+                            "teacher_import_execute_requested"
+                        ):
+                            st.session_state[
+                                "teacher_import_execute_requested"
+                            ] = False
+
+                            try:
+                                selected_batch_arg = (
+                                    None
+                                    if selected_batch_id == "__new__"
+                                    else selected_batch_id
+                                )
+
+                                with st.spinner(
+                                    "Đang xử lý đợt nhập giáo viên. "
+                                    "Vui lòng chờ..."
+                                ):
+                                    execution_results = (
+                                        admin_service.create_teacher_accounts_bulk(
+                                            access_token,
+                                            validation_results,
+                                            file_hash=import_hash,
+                                            batch_id=selected_batch_arg,
+                                        )
+                                    )
+
+                                st.session_state[
+                                    "teacher_import_execution_results"
+                                ] = execution_results
+
+                                st.success(
+                                    "Đã hoàn tất quá trình xử lý yêu cầu."
+                                )
+
+                                st.rerun()
+
+                            except AdminServiceError as exc:
+                                st.error(str(exc))
+
+                            except Exception:
+                                st.error(
+                                    "Đã xảy ra lỗi ngoài dự kiến. "
+                                    "Yêu cầu có thể đã được lưu trên Supabase. "
+                                    "Hãy kiểm tra lại đợt nhập trước khi "
+                                    "thực hiện thao tác tiếp theo."
+                                )
+
+                # Hiển thị kết quả xử lý hoặc kết quả đã lưu.
+                if results_to_display is not None:
+                    st.divider()
+
+                    st.markdown("### 📊 KẾT QUẢ TẠO TÀI KHOẢN")
+
+                    success_count = sum(
+                        1
+                        for item in results_to_display
+                        if item["status"] == "success"
+                    )
+
+                    failed_count = sum(
+                        1
+                        for item in results_to_display
+                        if item["status"] == "failed"
+                    )
+
+                    skipped_count = (
+                        len(results_to_display)
+                        - success_count
+                        - failed_count
+                    )
+
+                    col1, col2, col3 = st.columns(3)
+
+                    col1.metric("Thành công", success_count)
+                    col2.metric("Thất bại", failed_count)
+                    col3.metric("Cần bỏ qua/kiểm tra", skipped_count)
+
+                    st.dataframe(
+                        [
+                            {
+                                "Dòng Excel": item["row_number"],
+                                "Họ và tên": item["full_name"],
+                                "Email": item["email"],
+                                "Trạng thái": {
+                                    "success": "Thành công",
+                                    "failed": "Thất bại",
+                                    "skipped": "Đã bỏ qua / Kiểm tra",
+                                }.get(
+                                    item["status"],
+                                    item["status"],
+                                ),
+                                "Thông báo": item["message"],
+                            }
+                            for item in results_to_display
+                        ],
+                        use_container_width=True,
+                        hide_index=True,
+                    )
     try:
         users = admin_service.list_users(access_token)
 
@@ -588,6 +1067,10 @@ if is_admin:
                                 selected_status_user.user_id,
                                 new_status,
                             )
+
+                        st.session_state[
+                            "confirm_teacher_status_change"
+                        ] = False
 
                         st.success(
                             f"Đã {status_text} tài khoản "
@@ -705,6 +1188,10 @@ if is_admin:
                             f"Đã gửi yêu cầu khôi phục mật khẩu đến "
                             f"{selected_user.email}."
                         )
+
+                        st.session_state[
+                            "confirm_password_recovery"
+                        ] = False
 
                     except AdminServiceError as exc:
                         st.error(str(exc))

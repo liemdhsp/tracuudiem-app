@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import httpx
+import json
 import openpyxl
 
 from dataclasses import dataclass
 from typing import Any, Mapping
+from uuid import UUID
 
 from postgrest import SyncPostgrestClient
 
@@ -269,11 +272,16 @@ class AdminService:
                 response.raise_for_status()
 
                 data = response.json()
-                auth_users = (
-                    data.get("users", [])
-                    if isinstance(data, dict)
-                    else []
-                )
+
+                if (
+                    not isinstance(data, dict)
+                    or not isinstance(data.get("users"), list)
+                ):
+                    raise AdminServiceError(
+                        "Dữ liệu trả về từ Supabase Auth không hợp lệ."
+                    )
+
+                auth_users = data["users"]
 
                 for user in auth_users:
                     email = str(user.get("email") or "").strip().lower()
@@ -291,6 +299,50 @@ class AdminService:
         except Exception as exc:
             raise AdminServiceError(
                 "Không thể kiểm tra danh sách tài khoản Supabase Auth."
+            ) from exc
+
+    def get_existing_teacher_emails(self) -> set[str]:
+        """Return all emails already used in Auth or application profiles."""
+
+        try:
+            profile_emails: set[str] = set()
+
+            page_size = 500
+            start = 0
+
+            while True:
+                profile_response = (
+                    self.db.table("user_profiles")
+                    .select("email")
+                    .range(start, start + page_size - 1)
+                    .execute()
+                )
+
+                rows = profile_response.data or []
+
+                for row in rows:
+                    email = str(
+                        row.get("email") or ""
+                    ).strip().lower()
+
+                    if email:
+                        profile_emails.add(email)
+
+                if len(rows) < page_size:
+                    break
+
+                start += page_size
+
+            auth_emails = self.get_auth_user_emails()
+
+            return profile_emails | auth_emails
+
+        except AdminServiceError:
+            raise
+
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể kiểm tra email đã tồn tại trong hệ thống."
             ) from exc
         
     def update_teacher_status(
@@ -343,9 +395,23 @@ class AdminService:
                     "Chức năng này chỉ áp dụng cho tài khoản giáo viên."
                 )
 
-            self.db.table("user_profiles").update(
-                {"is_active": is_active}
-            ).eq("id", target_user_id).execute()
+            current_status = profile.get("is_active")
+
+            if current_status is is_active:
+                return
+
+            update_response = (
+                self.db.table("user_profiles")
+                .update({"is_active": is_active})
+                .eq("id", target_user_id)
+                .select("id")
+                .execute()
+            )
+
+            if not update_response.data:
+                raise AdminServiceError(
+                    "Không tìm thấy tài khoản giáo viên sau khi cập nhật."
+                )
 
         except AdminServiceError:
             raise
@@ -372,6 +438,11 @@ class AdminService:
             if isinstance(target_user_id, str)
             else ""
         )
+
+        if target_user_id == actor_id:
+            raise AdminServiceError(
+                "Không thể chỉnh sửa thông tin tài khoản đang đăng nhập."
+            )
 
         full_name = (
             full_name.strip()
@@ -424,10 +495,142 @@ class AdminService:
                 .execute()
             )
         except Exception as exc:
-            raise AdminServiceError(
-                "Không thể kiểm tra tài khoản giáo viên."
-            ) from exc
+            # Đọc lại hồ sơ để xác định UPDATE đã được Supabase
+            # thực hiện hay chưa trước khi quyết định rollback Auth.
+            try:
+                verify_profile_response = (
+                    self.db.table("user_profiles")
+                    .select("id, full_name, email, phone_number")
+                    .eq("id", target_user_id)
+                    .limit(1)
+                    .execute()
+                )
+                current_profiles = verify_profile_response.data or []
 
+            except Exception as verify_profile_exc:
+                raise AdminServiceError(
+                    "Không thể xác minh kết quả cập nhật hồ sơ. "
+                    "Chưa thực hiện rollback email Auth để tránh "
+                    "làm hai hệ thống không đồng bộ. "
+                    "Cần kiểm tra thủ công trước khi thao tác tiếp."
+                ) from verify_profile_exc
+
+            if not current_profiles:
+                raise AdminServiceError(
+                    "Không tìm thấy hồ sơ khi xác minh kết quả cập nhật. "
+                    "Cần kiểm tra thủ công; email Auth được giữ nguyên."
+                ) from exc
+
+            current_profile = current_profiles[0]
+
+            current_name = str(
+                current_profile.get("full_name") or ""
+            ).strip()
+
+            current_email = str(
+                current_profile.get("email") or ""
+            ).strip().lower()
+
+            current_phone = str(
+                current_profile.get("phone_number") or ""
+            ).strip() or None
+
+            old_name = str(
+                target.get("full_name") or ""
+            ).strip()
+
+            old_phone = str(
+                target.get("phone_number") or ""
+            ).strip() or None
+
+            # Kiểm tra UPDATE đã thực sự được commit hay chưa.
+            profile_has_new_values = (
+                current_name == full_name
+                and current_email == email
+                and current_phone == (phone_number or None)
+            )
+
+            if profile_has_new_values:
+                # UPDATE đã thành công nhưng phản hồi có thể bị mất.
+                # Không rollback Auth.
+                return
+
+            # Chỉ rollback nếu xác nhận hồ sơ vẫn giữ nguyên dữ liệu cũ.
+            profile_has_old_values = (
+                current_name == old_name
+                and current_email == old_email
+                and current_phone == old_phone
+            )
+
+            if not profile_has_old_values:
+                raise AdminServiceError(
+                    "Hồ sơ hiện tại không khớp hoàn toàn với dữ liệu "
+                    "cũ hoặc dữ liệu mới. Không tự động rollback email Auth. "
+                    "Cần kiểm tra thủ công."
+                ) from exc
+
+            # Chỉ cần rollback Auth khi email thực sự đã thay đổi.
+            if email_changed:
+                try:
+                    httpx.put(
+                        f"{self.url}/auth/v1/admin/users/{target_user_id}",
+                        headers=headers,
+                        json={
+                            "email": old_email,
+                            "email_confirm": True,
+                        },
+                        timeout=self.timeout_seconds,
+                    )
+                except Exception:
+                    # Phản hồi rollback không chắc chắn.
+                    # Tiếp tục GET để xác minh trạng thái thực tế.
+                    pass
+
+                try:
+                    verify_response = httpx.get(
+                        f"{self.url}/auth/v1/admin/users/{target_user_id}",
+                        headers=headers,
+                        timeout=self.timeout_seconds,
+                    )
+                    verify_response.raise_for_status()
+
+                    auth_data = verify_response.json()
+
+                    if isinstance(auth_data, dict) and isinstance(
+                        auth_data.get("user"), dict
+                    ):
+                        auth_data = auth_data["user"]
+
+                    restored_email = str(
+                        auth_data.get("email") or ""
+                    ).strip().lower()
+
+                    if restored_email != old_email:
+                        raise AdminServiceError(
+                            "Không xác minh được email Auth đã khôi phục "
+                            "về địa chỉ cũ. Cần kiểm tra thủ công."
+                        )
+
+                except AdminServiceError:
+                    raise
+
+                except Exception as verify_exc:
+                    raise AdminServiceError(
+                        "Không thể xác minh email sau khi rollback. "
+                        "Cần kiểm tra trạng thái Auth và hồ sơ giáo viên "
+                        "thủ công."
+                    ) from verify_exc
+
+            # Luôn báo lỗi nếu hồ sơ vẫn giữ nguyên dữ liệu cũ.
+            raise AdminServiceError(
+                "Cập nhật hồ sơ giáo viên thất bại. "
+                + (
+                    "Email trong Supabase Auth đã được xác minh "
+                    "khôi phục về địa chỉ cũ."
+                    if email_changed
+                    else "Dữ liệu hồ sơ chưa được cập nhật."
+                )
+            ) from exc
         if not target_response.data:
             raise AdminServiceError("Không tìm thấy tài khoản giáo viên.")
 
@@ -439,6 +642,12 @@ class AdminService:
             )
 
         old_email = str(target.get("email") or "").strip().lower()
+
+        if not old_email and email:
+            raise AdminServiceError(
+                "Email hiện tại của giáo viên không hợp lệ. "
+                "Không thể thực hiện thay đổi email."
+            )
 
         try:
             existing = (
@@ -467,6 +676,15 @@ class AdminService:
 
         email_changed = email != old_email
 
+        # Kiểm tra email mới có tồn tại trong Supabase Auth hay không.
+        if email_changed:
+            auth_emails = self.get_auth_user_emails()
+
+            if email in auth_emails:
+                raise AdminServiceError(
+                    "Email này đã được sử dụng trong Supabase Auth."
+                )
+
         # Cập nhật email trong Supabase Auth trước.
         if email_changed:
             try:
@@ -482,20 +700,78 @@ class AdminService:
 
                 if response.is_error:
                     raise AdminServiceError(
-                        "Không thể cập nhật email trong Supabase Auth. "
-                        "Email có thể đã được sử dụng."
+                        "Supabase Auth từ chối cập nhật email. "
+                        "Vui lòng kiểm tra email mới và quyền quản trị."
                     )
+
+            except httpx.RequestError as exc:
+                # Lỗi kết nối: chưa biết Auth đã cập nhật hay chưa.
+                try:
+                    verify_response = httpx.get(
+                        f"{self.url}/auth/v1/admin/users/{target_user_id}",
+                        headers=headers,
+                        timeout=self.timeout_seconds,
+                    )
+                    verify_response.raise_for_status()
+
+                    auth_data = verify_response.json()
+
+                    if isinstance(auth_data, dict) and isinstance(
+                        auth_data.get("user"), dict
+                    ):
+                        auth_data = auth_data["user"]
+
+                    if not isinstance(auth_data, dict):
+                        raise AdminServiceError(
+                            "Không thể xác minh trạng thái email "
+                            "trong Supabase Auth."
+                        )
+
+                    auth_email = str(
+                        auth_data.get("email") or ""
+                    ).strip().lower()
+
+                    if not auth_email:
+                        raise AdminServiceError(
+                            "Không xác định được email trong Supabase Auth."
+                        )
+
+                    if auth_email == old_email:
+                        raise AdminServiceError(
+                            "Supabase Auth vẫn giữ email cũ. "
+                            "Yêu cầu cập nhật email chưa được xác nhận."
+                        )
+
+                    if auth_email != email:
+                        raise AdminServiceError(
+                            "Email trong Supabase Auth không khớp "
+                            "với email yêu cầu. Cần kiểm tra lại."
+                        )
+
+                    # Email mới đã được xác nhận trong Auth.
+                    # Tiếp tục cập nhật user_profiles bên dưới.
+
+                except AdminServiceError:
+                    raise
+
+                except Exception as verify_exc:
+                    raise AdminServiceError(
+                        "Không thể xác minh trạng thái cập nhật email "
+                        "trong Supabase Auth. Vui lòng kiểm tra lại "
+                        "trước khi thực hiện thao tác tiếp theo."
+                    ) from verify_exc
 
             except AdminServiceError:
                 raise
+
             except Exception as exc:
                 raise AdminServiceError(
-                    "Không thể kết nối Supabase Auth để cập nhật email."
+                    "Không thể cập nhật email trong Supabase Auth."
                 ) from exc
 
         # Cập nhật hồ sơ ứng dụng.
         try:
-            (
+            profile_response = (
                 self.db.table("user_profiles")
                 .update(
                     {
@@ -505,14 +781,93 @@ class AdminService:
                     }
                 )
                 .eq("id", target_user_id)
+                .select("id")
                 .execute()
             )
 
+            if not profile_response.data:
+                raise AdminServiceError(
+                    "Không tìm thấy hồ sơ giáo viên sau khi thực hiện cập nhật."
+                )
+
+
         except Exception as exc:
-            # Nếu cập nhật hồ sơ thất bại, thử khôi phục email Auth.
+            # Đọc lại hồ sơ trước khi quyết định rollback Auth.
+            try:
+                verify_profile_response = (
+                    self.db.table("user_profiles")
+                    .select("id, full_name, email, phone_number")
+                    .eq("id", target_user_id)
+                    .limit(1)
+                    .execute()
+                )
+                current_profiles = verify_profile_response.data or []
+
+            except Exception as verify_profile_exc:
+                raise AdminServiceError(
+                    "Không thể xác minh kết quả cập nhật hồ sơ. "
+                    "Không tự động rollback email Auth để tránh "
+                    "làm hai hệ thống không đồng bộ. "
+                    "Cần kiểm tra thủ công."
+                ) from verify_profile_exc
+
+            if not current_profiles:
+                raise AdminServiceError(
+                    "Không tìm thấy hồ sơ khi xác minh kết quả cập nhật. "
+                    "Email Auth được giữ nguyên; cần kiểm tra thủ công."
+                ) from exc
+
+            current_profile = current_profiles[0]
+
+            current_name = str(
+                current_profile.get("full_name") or ""
+            ).strip()
+
+            current_email = str(
+                current_profile.get("email") or ""
+            ).strip().lower()
+
+            current_phone = str(
+                current_profile.get("phone_number") or ""
+            ).strip() or None
+
+            old_name = str(
+                target.get("full_name") or ""
+            ).strip()
+
+            old_phone = str(
+                target.get("phone_number") or ""
+            ).strip() or None
+
+            # Nếu hồ sơ đã có đầy đủ dữ liệu mới thì UPDATE
+            # thực tế đã thành công, dù phản hồi trước đó bị mất.
+            profile_has_new_values = (
+                current_name == full_name
+                and current_email == email
+                and current_phone == (phone_number or None)
+            )
+
+            if profile_has_new_values:
+                return
+
+            # Chỉ rollback khi xác nhận hồ sơ vẫn giữ nguyên dữ liệu cũ.
+            profile_has_old_values = (
+                current_name == old_name
+                and current_email == old_email
+                and current_phone == old_phone
+            )
+
+            if not profile_has_old_values:
+                raise AdminServiceError(
+                    "Hồ sơ hiện tại không khớp hoàn toàn với dữ liệu cũ "
+                    "hoặc dữ liệu mới. Không tự động rollback email Auth. "
+                    "Cần kiểm tra thủ công."
+                ) from exc
+
             if email_changed:
+                # Khôi phục email Auth về địa chỉ cũ.
                 try:
-                    rollback_response = httpx.put(
+                    httpx.put(
                         f"{self.url}/auth/v1/admin/users/{target_user_id}",
                         headers=headers,
                         json={
@@ -521,16 +876,59 @@ class AdminService:
                         },
                         timeout=self.timeout_seconds,
                     )
-                    rollback_response.raise_for_status()
-                except Exception as rollback_exc:
+                except Exception:
+                    # Phản hồi rollback không xác định.
+                    # Sẽ xác minh trạng thái thực tế bằng GET.
+                    pass
+
+                # Luôn xác minh email thực tế trong Auth.
+                try:
+                    verify_response = httpx.get(
+                        f"{self.url}/auth/v1/admin/users/{target_user_id}",
+                        headers=headers,
+                        timeout=self.timeout_seconds,
+                    )
+                    verify_response.raise_for_status()
+
+                    auth_data = verify_response.json()
+
+                    if isinstance(auth_data, dict) and isinstance(
+                        auth_data.get("user"), dict
+                    ):
+                        auth_data = auth_data["user"]
+
+                    if not isinstance(auth_data, dict):
+                        raise AdminServiceError(
+                            "Dữ liệu xác minh Supabase Auth không hợp lệ."
+                        )
+
+                    restored_email = str(
+                        auth_data.get("email") or ""
+                    ).strip().lower()
+
+                    if restored_email != old_email:
+                        raise AdminServiceError(
+                            "Không xác minh được email Auth đã khôi phục "
+                            "về địa chỉ cũ. Cần kiểm tra thủ công."
+                        )
+
+                except AdminServiceError:
+                    raise
+
+                except Exception as verify_exc:
                     raise AdminServiceError(
-                        "Không cập nhật được hồ sơ giáo viên và không thể "
-                        "khôi phục email trong Supabase Auth. "
-                        "Cần kiểm tra lại hai hệ thống."
-                    ) from rollback_exc
+                        "Không thể xác minh trạng thái khôi phục email "
+                        "trong Supabase Auth. Cần kiểm tra thủ công."
+                    ) from verify_exc
 
             raise AdminServiceError(
-                "Không thể cập nhật hồ sơ giáo viên."
+                "Cập nhật hồ sơ giáo viên thất bại. "
+                + (
+                    "Email trong Supabase Auth đã được xác minh "
+                    "khôi phục về địa chỉ cũ."
+                    if email_changed
+                    else "Dữ liệu hồ sơ chưa được cập nhật."
+                )
             ) from exc
 
     def send_recovery_email(
@@ -596,6 +994,647 @@ class AdminService:
                 "Đã xảy ra lỗi khi gửi email khôi phục mật khẩu."
             ) from exc
 
+    # --------------------------------------------------
+    # TEACHER INVITATION BATCHES (DURABLE / RPC-BASED)
+    # --------------------------------------------------
+
+    def _invitation_rpc(self, function_name: str, params: dict[str, Any]) -> Any:
+        """Call a privileged invitation RPC and return its JSON payload."""
+        try:
+            response = self.db.rpc(function_name, params).execute()
+            return response.data
+        except Exception as exc:
+            raise AdminServiceError(
+                f"Không thể thực hiện thao tác lưu trạng thái lời mời ({function_name})."
+            ) from exc
+
+    @staticmethod
+    def _rpc_object(data: Any, operation: str) -> dict[str, Any]:
+        if isinstance(data, dict):
+            return data
+        if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+            return data[0]
+        raise AdminServiceError(
+            f"Dữ liệu phản hồi từ Supabase không hợp lệ ({operation})."
+        )
+
+    def list_teacher_invitation_batches(
+        self,
+        access_token: str,
+        file_hash: str,
+    ) -> list[dict[str, Any]]:
+        """List all durable import batches that share an exact file hash."""
+        actor_id = self.verify_admin(access_token)
+        if not isinstance(file_hash, str) or len(file_hash) != 64:
+            raise AdminServiceError("Mã SHA-256 của tệp không hợp lệ.")
+        data = self._invitation_rpc(
+            "rpc_list_teacher_invitation_batches_by_hash",
+            {"p_actor_id": actor_id, "p_file_hash": file_hash.lower()},
+        )
+        if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
+            raise AdminServiceError("Danh sách đợt nhập từ Supabase không đúng định dạng.")
+        return data
+
+    def create_teacher_invitation_batch(
+        self,
+        access_token: str,
+        file_hash: str,
+        teachers: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Persist a batch and its email/row identifiers before sending invitations."""
+        actor_id = self.verify_admin(access_token)
+        if not isinstance(file_hash, str) or len(file_hash) != 64:
+            raise AdminServiceError("Mã SHA-256 của tệp không hợp lệ.")
+        if not isinstance(teachers, list) or not teachers:
+            raise AdminServiceError("Không có giáo viên hợp lệ để tạo đợt nhập.")
+
+        requests: list[dict[str, Any]] = []
+        seen_rows: set[int] = set()
+        seen_emails: set[str] = set()
+        for index, teacher in enumerate(teachers, start=1):
+            if not isinstance(teacher, dict) or teacher.get("is_valid") is not True:
+                continue
+            email = str(teacher.get("email") or "").strip().lower()
+            try:
+                row_number = int(teacher.get("row_number") or index + 1)
+            except (TypeError, ValueError):
+                row_number = index + 1
+            if row_number < 2 or not email or "@" not in email or any(c.isspace() for c in email):
+                raise AdminServiceError("Dữ liệu dòng/email không hợp lệ khi tạo đợt nhập.")
+            if row_number in seen_rows or email in seen_emails:
+                raise AdminServiceError("Tệp có số dòng hoặc email bị trùng; không thể tạo đợt nhập.")
+            seen_rows.add(row_number)
+            seen_emails.add(email)
+            requests.append({"row_number": row_number, "email": email})
+
+        if not requests:
+            raise AdminServiceError("Không có dòng hợp lệ để tạo đợt nhập.")
+        if len(requests) > 500:
+            raise AdminServiceError("Mỗi đợt nhập chỉ hỗ trợ tối đa 500 giáo viên.")
+
+        data = self._invitation_rpc(
+            "rpc_create_teacher_invitation_batch",
+            {
+                "p_actor_id": actor_id,
+                "p_file_hash": file_hash.lower(),
+                "p_requests": requests,
+            },
+        )
+        payload = self._rpc_object(data, "create batch")
+        if not payload.get("batch_id"):
+            raise AdminServiceError("Supabase không trả về batch_id sau khi tạo đợt nhập.")
+        return payload
+
+    def get_teacher_invitation_batch(
+        self,
+        access_token: str,
+        batch_id: str,
+    ) -> dict[str, Any]:
+        """Read a batch and its persisted request states."""
+        actor_id = self.verify_admin(access_token)
+        try:
+            normalized_batch_id = str(UUID(str(batch_id)))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise AdminServiceError("Mã đợt nhập không hợp lệ.") from exc
+        data = self._invitation_rpc(
+            "rpc_get_teacher_invitation_batch",
+            {"p_actor_id": actor_id, "p_batch_id": normalized_batch_id},
+        )
+        payload = self._rpc_object(data, "get batch")
+        if not isinstance(payload.get("batch"), dict) or not isinstance(payload.get("requests"), list):
+            raise AdminServiceError("Dữ liệu đợt nhập trong Supabase không đúng định dạng.")
+        return payload
+
+    def _find_auth_user_for_invitation(
+        self,
+        email: str,
+        invitation_request_id: str,
+    ) -> tuple[str, str | None, dict[str, Any] | None]:
+        """Search all Auth pages; distinguish exact match, absence and conflict."""
+        headers = {
+            "apikey": self.service_role_key,
+            "Authorization": f"Bearer {self.service_role_key}",
+            "Content-Type": "application/json",
+        }
+        normalized_email = email.strip().lower()
+        matched: list[dict[str, Any]] = []
+        email_exists = False
+        page = 1
+        per_page = 1000
+        try:
+            while True:
+                response = httpx.get(
+                    f"{self.url}/auth/v1/admin/users",
+                    headers=headers,
+                    params={"page": page, "per_page": per_page},
+                    timeout=self.timeout_seconds,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                users = payload.get("users") if isinstance(payload, dict) else None
+                if not isinstance(users, list):
+                    raise AdminServiceError("Dữ liệu người dùng Auth không đúng định dạng.")
+                for user in users:
+                    if not isinstance(user, dict):
+                        raise AdminServiceError("Một bản ghi Auth không đúng định dạng.")
+                    current_email = str(user.get("email") or "").strip().lower()
+                    if current_email != normalized_email:
+                        continue
+                    email_exists = True
+                    metadata = user.get("user_metadata")
+                    marker = metadata.get("invitation_request_id") if isinstance(metadata, dict) else None
+                    if str(marker or "") == invitation_request_id:
+                        matched.append(user)
+                if len(users) < per_page:
+                    break
+                page += 1
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể đối soát email trong Supabase Auth. Trạng thái lời mời chưa được kết luận."
+            ) from exc
+
+        if len(matched) == 1:
+            try:
+                user_id = str(UUID(str(matched[0].get("id"))))
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise AdminServiceError("Auth trả về ID tài khoản không hợp lệ; cần kiểm tra thủ công.") from exc
+            return "found", user_id, matched[0]
+        if len(matched) > 1:
+            return "conflict", None, None
+        if email_exists:
+            return "conflict", None, None
+        return "absent", None, None
+
+    def _verify_auth_invitation_user(
+        self,
+        user_id: str,
+        email: str,
+        invitation_request_id: str,
+    ) -> dict[str, Any]:
+        headers = {
+            "apikey": self.service_role_key,
+            "Authorization": f"Bearer {self.service_role_key}",
+            "Content-Type": "application/json",
+        }
+        try:
+            response = httpx.get(
+                f"{self.url}/auth/v1/admin/users/{user_id}",
+                headers=headers,
+                timeout=self.timeout_seconds,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            user = payload.get("user", payload) if isinstance(payload, dict) else None
+            if not isinstance(user, dict):
+                raise AdminServiceError("Không đọc được dữ liệu tài khoản Auth cần xác minh.")
+            verified_id = str(UUID(str(user.get("id"))))
+            verified_email = str(user.get("email") or "").strip().lower()
+            metadata = user.get("user_metadata")
+            marker = metadata.get("invitation_request_id") if isinstance(metadata, dict) else None
+            if verified_id != user_id or verified_email != email.lower() or str(marker or "") != invitation_request_id:
+                raise AdminServiceError(
+                    "Tài khoản Auth không khớp email và mã lời mời đã lưu. Không tạo hồ sơ; cần kiểm tra thủ công."
+                )
+            return user
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể xác minh trực tiếp tài khoản trong Supabase Auth."
+            ) from exc
+
+    def _ensure_teacher_profile(
+        self,
+        *,
+        user_id: str,
+        full_name: str,
+        email: str,
+        phone_number: str | None,
+        main_subject_id: str,
+    ) -> None:
+        """Idempotently create/verify the application profile; never delete Auth."""
+        expected_email = email.strip().lower()
+        columns = "id, full_name, email, phone_number, main_subject_id, role, is_active"
+        try:
+            by_id = (
+                self.db.table("user_profiles")
+                .select(columns)
+                .eq("id", user_id)
+                .limit(1)
+                .execute()
+            ).data or []
+            if by_id:
+                profile = by_id[0]
+                if str(profile.get("email") or "").strip().lower() != expected_email or profile.get("role") != "teacher":
+                    raise AdminServiceError(
+                        "ID Auth đã có hồ sơ nhưng email/vai trò không khớp. Cần kiểm tra thủ công."
+                    )
+                return
+
+            by_email = (
+                self.db.table("user_profiles")
+                .select(columns)
+                .ilike("email", expected_email)
+                .limit(1)
+                .execute()
+            ).data or []
+            if by_email:
+                raise AdminServiceError(
+                    "Email đã có hồ sơ gắn với một Auth ID khác. Không tự động hợp nhất; cần kiểm tra thủ công."
+                )
+
+            self.db.table("user_profiles").insert(
+                {
+                    "id": user_id,
+                    "full_name": full_name,
+                    "email": expected_email,
+                    "phone_number": phone_number or None,
+                    "main_subject_id": main_subject_id,
+                    "role": "teacher",
+                    "is_active": True,
+                }
+            ).execute()
+        except AdminServiceError:
+            raise
+        except Exception as insert_exc:
+            # A timeout/connection error may occur after the insert committed.
+            try:
+                check = (
+                    self.db.table("user_profiles")
+                    .select(columns)
+                    .eq("id", user_id)
+                    .limit(1)
+                    .execute()
+                ).data or []
+                if check:
+                    profile = check[0]
+                    if str(profile.get("email") or "").strip().lower() == expected_email and profile.get("role") == "teacher":
+                        return
+            except Exception as check_exc:
+                raise AdminServiceError(
+                    "Tạo hồ sơ gặp lỗi và không thể xác minh kết quả. Tài khoản Auth được giữ nguyên; hãy tiếp tục đối soát đợt nhập."
+                ) from check_exc
+            raise AdminServiceError(
+                "Không thể tạo hồ sơ giáo viên. Tài khoản Auth được giữ nguyên; hãy tiếp tục đối soát đợt nhập."
+            ) from insert_exc
+
+    def _invitation_state_rpc(
+        self,
+        function_name: str,
+        actor_id: str,
+        request_id: str,
+        lease_token: str | None = None,
+        error: str | None = None,
+        auth_user_id: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "p_actor_id": actor_id,
+            "p_request_id": request_id,
+        }
+        if lease_token is not None:
+            params["p_lease_token"] = lease_token
+        if error is not None:
+            params["p_error"] = str(error)[:4000]
+        if auth_user_id is not None:
+            params["p_auth_user_id"] = auth_user_id
+        return self._rpc_object(
+            self._invitation_rpc(function_name, params),
+            function_name,
+        )
+
+    def _claim_teacher_invitation(
+        self,
+        actor_id: str,
+        request_id: str,
+    ) -> dict[str, Any]:
+        return self._rpc_object(
+            self._invitation_rpc(
+                "rpc_claim_teacher_invitation_request",
+                {
+                    "p_actor_id": actor_id,
+                    "p_request_id": request_id,
+                    "p_lease_seconds": 300,
+                },
+            ),
+            "claim request",
+        )
+
+    def _renew_teacher_invitation_lease(
+        self,
+        actor_id: str,
+        request_id: str,
+        lease_token: str,
+    ) -> None:
+        self._rpc_object(
+            self._invitation_rpc(
+                "rpc_renew_teacher_invitation_lease",
+                {
+                    "p_actor_id": actor_id,
+                    "p_request_id": request_id,
+                    "p_lease_token": lease_token,
+                    "p_lease_seconds": 300,
+                },
+            ),
+            "renew lease",
+        )
+
+    def _process_teacher_invitation_request(
+        self,
+        *,
+        actor_id: str,
+        request: dict[str, Any],
+        teacher: dict[str, Any],
+    ) -> tuple[str, str | None, str]:
+        """Reconcile Auth, create/verify profile, and complete one durable request."""
+        request_id = str(request.get("id") or "")
+        email = str(teacher.get("email") or "").strip().lower()
+        invitation_id = str(request.get("invitation_request_id") or "")
+        full_name = str(teacher.get("full_name") or "").strip()
+        phone = str(teacher.get("phone_number") or "").strip() or None
+        subject_id = str(teacher.get("main_subject_id") or "").strip()
+        persisted_status = str(request.get("status") or "pending")
+        auth_user_id = str(request.get("auth_user_id") or "").strip() or None
+
+        if not request_id or not invitation_id:
+            return "failed", None, "Thiếu mã yêu cầu hoặc mã lời mời đã lưu trong Supabase."
+        if persisted_status == "completed":
+            return "success", auth_user_id, "Yêu cầu đã hoàn tất trước đó; sử dụng kết quả đã lưu."
+        if persisted_status == "failed":
+            return "failed", None, str(request.get("last_error") or "Yêu cầu đã thất bại; không tự động gửi lại.")
+
+        # An uncertain request is reconciled before it can ever be retried.
+        if persisted_status in ("uncertain", "manual_review"):
+            try:
+                auth_state, found_id, _ = self._find_auth_user_for_invitation(email, invitation_id)
+            except AdminServiceError as exc:
+                return "uncertain", None, str(exc)
+            if auth_state == "found" and found_id:
+                try:
+                    self._verify_auth_invitation_user(found_id, email, invitation_id)
+                    self._invitation_state_rpc(
+                        "rpc_resolve_teacher_invitation_auth_created",
+                        actor_id,
+                        request_id,
+                        auth_user_id=found_id,
+                    )
+                    auth_user_id = found_id
+                except AdminServiceError as exc:
+                    return "manual_review", None, str(exc)
+            elif auth_state == "absent":
+                try:
+                    self._invitation_state_rpc(
+                        "rpc_resolve_teacher_invitation_absent",
+                        actor_id,
+                        request_id,
+                    )
+                    persisted_status = "pending"
+                except AdminServiceError as exc:
+                    return "uncertain", None, str(exc)
+            else:
+                return "manual_review", None, (
+                    "Email đã tồn tại nhưng không khớp mã lời mời của đợt nhập. "
+                    "Không gửi lại và không tạo hồ sơ tự động; cần kiểm tra thủ công."
+                )
+
+        try:
+            claim = self._claim_teacher_invitation(actor_id, request_id)
+        except AdminServiceError as exc:
+            return "processing", auth_user_id, str(exc)
+
+        if claim.get("claimed") is not True:
+            status = str(claim.get("status") or "processing")
+            if status == "uncertain":
+                # A lease expired before Auth identity was recorded. Reconcile now.
+                try:
+                    auth_state, found_id, _ = self._find_auth_user_for_invitation(email, invitation_id)
+                    if auth_state == "found" and found_id:
+                        self._verify_auth_invitation_user(found_id, email, invitation_id)
+                        self._invitation_state_rpc(
+                            "rpc_resolve_teacher_invitation_auth_created",
+                            actor_id,
+                            request_id,
+                            auth_user_id=found_id,
+                        )
+                        request = dict(request, status="auth_created", auth_user_id=found_id)
+                        return self._process_teacher_invitation_request(
+                            actor_id=actor_id, request=request, teacher=teacher
+                        )
+                    if auth_state == "absent":
+                        self._invitation_state_rpc(
+                            "rpc_resolve_teacher_invitation_absent",
+                            actor_id,
+                            request_id,
+                        )
+                        request = dict(request, status="pending", auth_user_id=None)
+                        return self._process_teacher_invitation_request(
+                            actor_id=actor_id, request=request, teacher=teacher
+                        )
+                    return "manual_review", None, "Email Auth không khớp mã lời mời; cần kiểm tra thủ công."
+                except AdminServiceError as exc:
+                    return "uncertain", None, str(exc)
+            if status == "completed":
+                return "success", auth_user_id, "Yêu cầu đã được một tiến trình khác hoàn tất."
+            return status, auth_user_id, str(claim.get("message") or "Yêu cầu hiện chưa thể xử lý.")
+
+        lease_token = str(claim.get("lease_token") or "")
+        if not lease_token:
+            return "processing", auth_user_id, "Supabase không trả về lease_token; không thể tiếp tục an toàn."
+        auth_user_id = str(claim.get("auth_user_id") or auth_user_id or "").strip() or None
+
+        def mark_auth_and_reclaim(found_user_id: str) -> tuple[str | None, str | None]:
+            self._verify_auth_invitation_user(found_user_id, email, invitation_id)
+            self._invitation_state_rpc(
+                "rpc_mark_teacher_invitation_auth_created",
+                actor_id,
+                request_id,
+                lease_token=lease_token,
+                auth_user_id=found_user_id,
+            )
+            new_claim = self._claim_teacher_invitation(actor_id, request_id)
+            if new_claim.get("claimed") is not True:
+                return None, str(new_claim.get("message") or new_claim.get("status") or "Không thể claim lại yêu cầu.")
+            new_token = str(new_claim.get("lease_token") or "")
+            new_auth_id = str(new_claim.get("auth_user_id") or found_user_id)
+            if not new_token:
+                return None, "Không nhận được lease_token sau khi xác nhận Auth đã tạo."
+            return new_token, new_auth_id
+
+        try:
+            if auth_user_id:
+                self._verify_auth_invitation_user(auth_user_id, email, invitation_id)
+            else:
+                auth_state, found_id, _ = self._find_auth_user_for_invitation(email, invitation_id)
+                if auth_state == "conflict":
+                    self._invitation_state_rpc(
+                        "rpc_mark_teacher_invitation_manual_review",
+                        actor_id,
+                        request_id,
+                        lease_token=lease_token,
+                        error="Email tồn tại trong Auth nhưng không khớp invitation_request_id đã lưu.",
+                    )
+                    return "manual_review", None, "Email đã tồn tại trong Auth nhưng không khớp mã lời mời. Cần kiểm tra thủ công."
+                if auth_state == "found" and found_id:
+                    new_token, new_auth_id = mark_auth_and_reclaim(found_id)
+                    if not new_token or not new_auth_id:
+                        return "processing", found_id, new_auth_id or "Không thể claim lại yêu cầu sau khi xác nhận Auth."
+                    lease_token, auth_user_id = new_token, new_auth_id
+                else:
+                    # Renew immediately before the external side effect.
+                    self._renew_teacher_invitation_lease(actor_id, request_id, lease_token)
+                    headers = {
+                        "apikey": self.service_role_key,
+                        "Authorization": f"Bearer {self.service_role_key}",
+                        "Content-Type": "application/json",
+                    }
+                    http_status: int | None = None
+                    is_http_error = False
+                    try:
+                        response = httpx.post(
+                            f"{self.url}/auth/v1/invite",
+                            params={"redirect_to": "https://tracuudiem-thpttanchau.streamlit.app/"},
+                            headers=headers,
+                            json={
+                                "email": email,
+                                "data": {
+                                    "full_name": full_name,
+                                    "invitation_request_id": invitation_id,
+                                },
+                            },
+                            timeout=self.timeout_seconds,
+                        )
+                        http_status = response.status_code
+                        is_http_error = response.is_error
+                    except httpx.RequestError as invite_exc:
+                        # The request may have reached Auth. Never blindly repeat it.
+                        try:
+                            reconcile_state, reconcile_id, _ = self._find_auth_user_for_invitation(email, invitation_id)
+                        except AdminServiceError:
+                            self._invitation_state_rpc(
+                                "rpc_mark_teacher_invitation_uncertain",
+                                actor_id,
+                                request_id,
+                                lease_token=lease_token,
+                                error="Lỗi kết nối khi gửi lời mời; không thể xác định kết quả Auth.",
+                            )
+                            return "uncertain", None, "Lỗi kết nối khi gửi lời mời; trạng thái Auth chưa xác định. Hệ thống sẽ không gửi lại tự động."
+                        if reconcile_state == "found" and reconcile_id:
+                            new_token, new_auth_id = mark_auth_and_reclaim(reconcile_id)
+                            if not new_token or not new_auth_id:
+                                return "processing", reconcile_id, new_auth_id or "Không thể claim lại yêu cầu."
+                            lease_token, auth_user_id = new_token, new_auth_id
+                        elif reconcile_state == "absent":
+                            self._invitation_state_rpc(
+                                "rpc_mark_teacher_invitation_uncertain",
+                                actor_id,
+                                request_id,
+                                lease_token=lease_token,
+                                error="Lỗi kết nối khi gửi lời mời; cần xác minh Auth trước khi thử lại.",
+                            )
+                            return "uncertain", None, "Lỗi kết nối và chưa tìm thấy tài khoản Auth. Yêu cầu được giữ ở trạng thái cần đối soát, không tự gửi lại."
+                        else:
+                            self._invitation_state_rpc(
+                                "rpc_mark_teacher_invitation_manual_review",
+                                actor_id,
+                                request_id,
+                                lease_token=lease_token,
+                                error="Email tồn tại nhưng metadata không khớp sau lỗi kết nối.",
+                            )
+                            return "manual_review", None, "Email Auth có tồn tại nhưng không khớp mã lời mời; cần kiểm tra thủ công."
+
+                    if not auth_user_id and not is_http_error:
+                        # Even a 2xx response is not enough: verify the durable Auth record.
+                        reconcile_state, reconcile_id, _ = self._find_auth_user_for_invitation(email, invitation_id)
+                        if reconcile_state == "found" and reconcile_id:
+                            new_token, new_auth_id = mark_auth_and_reclaim(reconcile_id)
+                            if not new_token or not new_auth_id:
+                                return "processing", reconcile_id, new_auth_id or "Không thể claim lại yêu cầu."
+                            lease_token, auth_user_id = new_token, new_auth_id
+                        elif reconcile_state == "conflict":
+                            self._invitation_state_rpc(
+                                "rpc_mark_teacher_invitation_manual_review",
+                                actor_id,
+                                request_id,
+                                lease_token=lease_token,
+                                error="Email tồn tại nhưng Auth metadata không khớp phản hồi lời mời.",
+                            )
+                            return "manual_review", None, "Email Auth không khớp mã lời mời; cần kiểm tra thủ công."
+                        else:
+                            self._invitation_state_rpc(
+                                "rpc_mark_teacher_invitation_uncertain",
+                                actor_id,
+                                request_id,
+                                lease_token=lease_token,
+                                error="Auth chưa xuất hiện sau phản hồi gửi lời mời thành công.",
+                            )
+                            return "uncertain", None, "Auth chưa xác nhận được sau khi gửi lời mời; không gửi lại tự động."
+                    elif not auth_user_id and is_http_error:
+                        # Reconcile first: some Auth errors can be returned after a successful create.
+                        reconcile_state, reconcile_id, _ = self._find_auth_user_for_invitation(email, invitation_id)
+                        if reconcile_state == "found" and reconcile_id:
+                            new_token, new_auth_id = mark_auth_and_reclaim(reconcile_id)
+                            if not new_token or not new_auth_id:
+                                return "processing", reconcile_id, new_auth_id or "Không thể claim lại yêu cầu."
+                            lease_token, auth_user_id = new_token, new_auth_id
+                        elif reconcile_state == "conflict":
+                            self._invitation_state_rpc(
+                                "rpc_mark_teacher_invitation_manual_review",
+                                actor_id,
+                                request_id,
+                                lease_token=lease_token,
+                                error=f"Auth API trả HTTP {http_status}; email đã tồn tại nhưng không khớp mã lời mời.",
+                            )
+                            return "manual_review", None, f"Auth API trả HTTP {http_status}; email đang tồn tại nhưng không khớp mã lời mời. Cần kiểm tra thủ công."
+                        elif 400 <= http_status < 500:
+                            self._invitation_state_rpc(
+                                "rpc_mark_teacher_invitation_failed",
+                                actor_id,
+                                request_id,
+                                lease_token=lease_token,
+                                error=f"Supabase Auth từ chối lời mời (HTTP {http_status}).",
+                            )
+                            return "failed", None, f"Supabase Auth từ chối lời mời (HTTP {http_status}); không tự động gửi lại."
+                        else:
+                            self._invitation_state_rpc(
+                                "rpc_mark_teacher_invitation_uncertain",
+                                actor_id,
+                                request_id,
+                                lease_token=lease_token,
+                                error=f"Supabase Auth trả HTTP {http_status}; cần đối soát trước khi thử lại.",
+                            )
+                            return "uncertain", None, f"Supabase Auth trả HTTP {http_status}; trạng thái chưa chắc chắn, không tự gửi lại."
+
+            if not auth_user_id:
+                return "processing", None, "Đã claim yêu cầu nhưng chưa xác định được Auth user ID."
+
+            # Keep the lease alive before the profile write.
+            self._renew_teacher_invitation_lease(actor_id, request_id, lease_token)
+            self._ensure_teacher_profile(
+                user_id=auth_user_id,
+                full_name=full_name,
+                email=email,
+                phone_number=phone,
+                main_subject_id=subject_id,
+            )
+            self._invitation_state_rpc(
+                "rpc_complete_teacher_invitation_request",
+                actor_id,
+                request_id,
+                lease_token=lease_token,
+            )
+            return "success", auth_user_id, "Đã xác minh Auth, đồng bộ hồ sơ và hoàn tất yêu cầu."
+
+        except AdminServiceError as exc:
+            # Keep the claimed request recoverable. Once the lease expires,
+            # claim/reconciliation decides whether Auth was created.
+            return "processing", auth_user_id, str(exc)
+        except Exception:
+            return "processing", auth_user_id, (
+                "Đã xảy ra lỗi ngoài dự kiến. Yêu cầu vẫn được lưu; sau khi lease hết hạn, "
+                "hệ thống sẽ đối soát Auth trước khi xử lý tiếp."
+            )
+
     def create_teacher_account(
         self,
         access_token: str,
@@ -604,153 +1643,293 @@ class AdminService:
         phone_number: str | None = None,
         main_subject_id: str | None = None,
     ) -> str:
-        """Create a teacher account and send an invitation email."""
-
+        """Create or resume one teacher invitation using the durable batch mechanism."""
         self.verify_admin(access_token)
-
-        full_name = (
-            full_name.strip()
-            if isinstance(full_name, str)
-            else ""
-        )
-        email = (
-            email.strip().lower()
-            if isinstance(email, str)
-            else ""
-        )
-
-        # Chuẩn hóa và kiểm tra số điện thoại.
-        phone_number = (
-            "".join(
-                char for char in phone_number
-                if char.isdigit()
-            )
-            if isinstance(phone_number, str)
-            else ""
-        )
-
-        if phone_number and (
-            len(phone_number) != 10
-            or not phone_number.startswith("0")
-        ):
-            raise AdminServiceError(
-                "Số điện thoại phải có 10 chữ số và bắt đầu bằng số 0."
-            )
-
+        full_name = str(full_name or "").strip()
+        email = str(email or "").strip().lower()
+        phone = "".join(c for c in str(phone_number or "") if c.isdigit())
+        if len(phone) == 9:
+            phone = "0" + phone
         if not full_name:
             raise AdminServiceError("Vui lòng nhập họ và tên giáo viên.")
-
-        if (
-            not email
-            or "@" not in email
-            or any(char.isspace() for char in email)
-        ):
+        if not email or email.count("@") != 1 or any(c.isspace() for c in email):
             raise AdminServiceError("Địa chỉ email không hợp lệ.")
+        if phone and (len(phone) != 10 or not phone.startswith("0")):
+            raise AdminServiceError("Số điện thoại phải có 10 chữ số và bắt đầu bằng số 0.")
+        try:
+            subject_id = str(UUID(str(main_subject_id)))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise AdminServiceError("Vui lòng chọn môn dạy chính hợp lệ.") from exc
 
-        headers = {
-            "apikey": self.service_role_key,
-            "Authorization": f"Bearer {self.service_role_key}",
-            "Content-Type": "application/json",
+        teacher = {
+            "row_number": 2,
+            "full_name": full_name,
+            "email": email,
+            "phone_number": phone,
+            "main_subject_id": subject_id,
+            "is_valid": True,
         }
-
-        # Kiểm tra email đã tồn tại trong hồ sơ ứng dụng.
-        try:
-            existing = (
-                self.db.table("user_profiles")
-                .select("id")
-                .ilike("email", email)
-                .limit(1)
-                .execute()
-            )
-        except Exception as exc:
+        canonical = json.dumps(
+            {"email": email, "full_name": full_name, "phone_number": phone, "main_subject_id": subject_id},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        file_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        existing_batches = self.list_teacher_invitation_batches(access_token, file_hash)
+        if len(existing_batches) > 1:
             raise AdminServiceError(
-                "Không thể kiểm tra email tài khoản."
-            ) from exc
+                "Có nhiều đợt nhập trùng dữ liệu tài khoản này. Hãy chọn đợt cần tiếp tục trong giao diện nhập Excel hoặc kiểm tra thủ công."
+            )
+        if existing_batches:
+            batch_id = str(existing_batches[0].get("id") or "")
+        else:
+            created = self.create_teacher_invitation_batch(access_token, file_hash, [teacher])
+            batch_id = str(created.get("batch_id") or "")
+        results = self.create_teacher_accounts_bulk(
+            access_token,
+            [teacher],
+            file_hash=file_hash,
+            batch_id=batch_id,
+        )
+        if results and results[0].get("status") == "success" and results[0].get("user_id"):
+            return str(results[0]["user_id"])
+        message = results[0].get("message") if results else "Không nhận được kết quả xử lý."
+        raise AdminServiceError(str(message))
 
-        if existing.data:
+
+    @staticmethod
+    def calculate_teacher_import_hash(
+        teachers: list[dict[str, Any]],
+    ) -> str:
+        """Calculate a stable SHA-256 hash from normalized teacher records."""
+
+        if not isinstance(teachers, list) or not teachers:
             raise AdminServiceError(
-                "Email này đã có tài khoản trong hệ thống."
+                "Danh sách giáo viên không có dữ liệu để tính mã SHA-256."
             )
 
-        # Gửi lời mời và tạo tài khoản trong Supabase Auth.
-        try:
-            response = httpx.post(
-                f"{self.url}/auth/v1/invite",
-                params={
-                    "redirect_to": (
-                        "https://tracuudiem-thpttanchau.streamlit.app/"
-                    )
-                },
-                headers=headers,
-                json={
-                    "email": email,
-                    "data": {"full_name": full_name},
-                },
-                timeout=self.timeout_seconds,
+        canonical_rows = []
+
+        for index, item in enumerate(teachers, start=1):
+            if not isinstance(item, dict) or item.get("is_valid") is not True:
+                continue
+
+            full_name = str(item.get("full_name") or "").strip()
+            email = str(item.get("email") or "").strip().lower()
+
+            phone = "".join(
+                char
+                for char in str(item.get("phone_number") or "")
+                if char.isdigit()
             )
 
-            if response.is_error:
+            if len(phone) == 9:
+                phone = "0" + phone
+
+            try:
+                row_number = int(item.get("row_number") or index + 1)
+                subject_id = str(UUID(str(item.get("main_subject_id"))))
+            except (ValueError, TypeError, AttributeError) as exc:
                 raise AdminServiceError(
-                    "Không thể tạo tài khoản hoặc gửi lời mời. "
-                    "Email có thể đã được sử dụng."
-                )
+                    f"Dữ liệu dòng {index + 1} không có số dòng "
+                    "hoặc ID môn học hợp lệ."
+                ) from exc
 
-            auth_data = response.json()
-            user_id = auth_data.get("id")
-
-            if not user_id and isinstance(auth_data.get("user"), dict):
-                user_id = auth_data["user"].get("id")
-
-            if not user_id:
-                raise AdminServiceError(
-                    "Supabase không trả về ID tài khoản vừa tạo."
-                )
-
-        except AdminServiceError:
-            raise
-        except Exception as exc:
-            raise AdminServiceError(
-                "Không thể tạo tài khoản hoặc gửi email mời."
-            ) from exc
-
-        # Tạo hồ sơ giáo viên tương ứng trong user_profiles.
-        try:
-            self.db.table("user_profiles").insert(
+            canonical_rows.append(
                 {
-                    "id": user_id,
+                    "row_number": row_number,
                     "full_name": full_name,
                     "email": email,
-                    "phone_number": phone_number or None,
-                    "main_subject_id": main_subject_id or None,
-                    "role": "teacher",
-                    "role": "teacher",
-                    "is_active": True,
+                    "phone_number": phone,
+                    "main_subject_id": subject_id,
                 }
-            ).execute()
+            )
 
-        except Exception as exc:
-            # Nếu tạo hồ sơ thất bại, thử xóa tài khoản Auth vừa tạo.
-            try:
-                cleanup_response = httpx.delete(
-                    f"{self.url}/auth/v1/admin/users/{user_id}",
-                    headers=headers,
-                    timeout=self.timeout_seconds,
-                )
-                cleanup_response.raise_for_status()
-            except Exception as cleanup_exc:
-                raise AdminServiceError(
-                    "Tạo tài khoản Auth thành công nhưng không tạo được "
-                    "hồ sơ giáo viên và cũng không thể tự động xóa tài khoản. "
-                    "Cần kiểm tra Supabase Auth và user_profiles."
-                ) from cleanup_exc
-
+        if not canonical_rows:
             raise AdminServiceError(
-                "Không thể tạo hồ sơ giáo viên. "
-                "Tài khoản Auth vừa tạo đã được hoàn tác."
-            ) from exc
+                "Không có giáo viên hợp lệ để tính mã SHA-256."
+            )
 
-        return str(user_id)
-    
+        serialized = json.dumps(
+            canonical_rows,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+        return hashlib.sha256(
+            serialized.encode("utf-8")
+        ).hexdigest()
+
+
+    def create_teacher_accounts_bulk(
+        self,
+        access_token: str,
+        teachers: list[dict[str, Any]],
+        *,
+        file_hash: str | None = None,
+        batch_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Create/resume a batch; the database is the source of truth across sessions."""
+        actor_id = self.verify_admin(access_token)
+        if not isinstance(teachers, list) or not teachers:
+            raise AdminServiceError("Danh sách giáo viên không có dữ liệu.")
+
+        active_subjects = self.get_active_subjects()
+        active_subject_ids = {subject["id"] for subject in active_subjects.values()}
+        normalized_teachers: list[dict[str, Any]] = []
+        seen_emails: set[str] = set()
+        seen_rows: set[int] = set()
+        for index, raw in enumerate(teachers, start=1):
+            if not isinstance(raw, dict) or raw.get("is_valid") is not True:
+                continue
+            teacher = dict(raw)
+            teacher["full_name"] = str(raw.get("full_name") or "").strip()
+            teacher["email"] = str(raw.get("email") or "").strip().lower()
+            phone = "".join(c for c in str(raw.get("phone_number") or "") if c.isdigit())
+            if len(phone) == 9:
+                phone = "0" + phone
+            teacher["phone_number"] = phone
+            try:
+                teacher["row_number"] = int(raw.get("row_number") or index + 1)
+                teacher["main_subject_id"] = str(UUID(str(raw.get("main_subject_id"))))
+            except (ValueError, TypeError, AttributeError):
+                raise AdminServiceError(f"Dữ liệu dòng {index + 1} không có số dòng hoặc ID môn học hợp lệ.")
+            if not teacher["full_name"] or not teacher["email"] or "@" not in teacher["email"]:
+                raise AdminServiceError(f"Thiếu họ tên hoặc email hợp lệ ở dòng {teacher['row_number']}.")
+            if phone and (
+                len(phone) != 10 or not phone.startswith("0")
+            ):
+                raise AdminServiceError(
+                    f"Số điện thoại ở dòng {teacher['row_number']} không hợp lệ."
+                )
+            if teacher["main_subject_id"] not in active_subject_ids:
+                raise AdminServiceError(f"Môn dạy chính ở dòng {teacher['row_number']} không còn hoạt động.")
+            if teacher["email"] in seen_emails or teacher["row_number"] in seen_rows:
+                raise AdminServiceError("Tệp có email hoặc số dòng bị trùng.")
+            seen_emails.add(teacher["email"])
+            seen_rows.add(teacher["row_number"])
+            normalized_teachers.append(teacher)
+
+        if not normalized_teachers:
+            raise AdminServiceError("Không có giáo viên hợp lệ để xử lý.")
+        if len(normalized_teachers) > 500:
+            raise AdminServiceError("Mỗi đợt nhập chỉ hỗ trợ tối đa 500 giáo viên.")
+        calculated_file_hash = self.calculate_teacher_import_hash(
+            normalized_teachers
+        )
+        # Giữ tương thích với các đợt tạo tài khoản riêng lẻ
+        # được lưu bằng cấu trúc SHA-256 cũ (không có row_number).
+        legacy_single_hash = None
+
+        if (
+            len(normalized_teachers) == 1
+            and normalized_teachers[0]["row_number"] == 2
+        ):
+            teacher = normalized_teachers[0]
+
+            legacy_payload = {
+                "email": teacher["email"],
+                "full_name": teacher["full_name"],
+                "phone_number": teacher["phone_number"],
+                "main_subject_id": teacher["main_subject_id"],
+            }
+
+            legacy_serialized = json.dumps(
+                legacy_payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+
+            legacy_single_hash = hashlib.sha256(
+                legacy_serialized.encode("utf-8")
+            ).hexdigest()
+
+        accepted_hashes = {calculated_file_hash}
+
+        if legacy_single_hash:
+            accepted_hashes.add(legacy_single_hash)
+
+        if file_hash is None:
+            file_hash = calculated_file_hash
+
+        elif (
+            not isinstance(file_hash, str)
+            or file_hash.lower() not in accepted_hashes
+        ):
+            raise AdminServiceError(
+                "Mã SHA-256 không khớp với dữ liệu giáo viên "
+                "đang xử lý. Không tiếp tục nhập danh sách."
+            )
+        else:
+            file_hash = file_hash.lower()
+
+        if batch_id:
+            persisted = self.get_teacher_invitation_batch(access_token, batch_id)
+            if str(persisted["batch"].get("file_hash") or "") != file_hash:
+                raise AdminServiceError("Mã SHA-256 không khớp đợt nhập đã chọn; không tiếp tục xử lý.")
+        else:
+            created = self.create_teacher_invitation_batch(access_token, file_hash, normalized_teachers)
+            batch_id = str(created["batch_id"])
+            persisted = self.get_teacher_invitation_batch(access_token, batch_id)
+
+        request_map = {
+            (int(item.get("row_number")), str(item.get("email") or "").lower()): item
+            for item in persisted["requests"]
+            if isinstance(item, dict)
+        }
+        results: list[dict[str, Any]] = []
+        for teacher in normalized_teachers:
+            key = (teacher["row_number"], teacher["email"])
+            request = request_map.get(key)
+            if request is None:
+                results.append({
+                    "row_number": teacher["row_number"],
+                    "full_name": teacher["full_name"],
+                    "email": teacher["email"],
+                    "status": "manual_review",
+                    "user_id": None,
+                    "message": "Không tìm thấy yêu cầu tương ứng trong đợt nhập đã lưu.",
+                })
+                continue
+
+            if str(request.get("status")) == "completed":
+                user_id = request.get("auth_user_id")
+
+                if user_id:
+                    status = "success"
+                    message = (
+                        "Yêu cầu đã hoàn tất trước đó. "
+                        "Không gửi lại email mời."
+                    )
+                else:
+                    status = "skipped"
+                    message = (
+                        "Yêu cầu đã completed nhưng thiếu auth_user_id. "
+                        "Cần kiểm tra thủ công."
+                    )
+            else:
+                status, user_id, message = (
+                    self._process_teacher_invitation_request(
+                        actor_id=actor_id,
+                        request=request,
+                        teacher=teacher,
+                    )
+                )
+
+            results.append({
+                "row_number": teacher["row_number"],
+                "full_name": teacher["full_name"],
+                "email": teacher["email"],
+                "status": status,
+                "user_id": user_id,
+                "message": message,
+            })
+
+        return results
+
     def read_teacher_excel(
         self,
         uploaded_file,
@@ -849,11 +2028,17 @@ class AdminService:
             subjects = {}
 
             for subject in response.data or []:
-                subject_name = str(
+                subject_name = self.normalize_subject_name(
                     subject.get("subject_name") or ""
-                ).strip().casefold()
+                )
 
                 if subject_name:
+                    if subject_name in subjects:
+                        raise AdminServiceError(
+                            f"Phát hiện môn học bị trùng tên: "
+                            f"{subject['subject_name']}."
+                        )
+
                     subjects[subject_name] = {
                         "id": str(subject["id"]),
                         "subject_code": str(subject["subject_code"]),
@@ -861,6 +2046,9 @@ class AdminService:
                     }
 
             return subjects
+
+        except AdminServiceError:
+            raise
 
         except Exception as exc:
             raise AdminServiceError(
@@ -928,24 +2116,9 @@ class AdminService:
                 "Danh sách giáo viên không có dữ liệu."
             )
 
-        # Lấy email đã tồn tại trong hồ sơ ứng dụng và Supabase Auth.
+        # Chỉ kiểm tra môn học đang hoạt động. Email đã tồn tại được xử lý
+        # trong bước đối soát Auth theo invitation_request_id đã lưu.
         try:
-            profile_response = (
-                self.db.table("user_profiles")
-                .select("email")
-                .execute()
-            )
-
-            profile_emails = {
-                str(row.get("email") or "").strip().lower()
-                for row in profile_response.data or []
-                if row.get("email")
-            }
-
-            auth_emails = self.get_auth_user_emails()
-
-            existing_emails = profile_emails | auth_emails
-
             active_subjects = self.get_active_subjects()
 
         except AdminServiceError:
@@ -961,7 +2134,12 @@ class AdminService:
         email_rows: dict[str, list[int]] = {}
 
         for index, teacher in enumerate(teachers):
-            email = str(teacher.get("email") or "").strip().lower()
+            if not isinstance(teacher, dict):
+                continue
+
+            email = str(
+                teacher.get("email") or ""
+            ).strip().lower()
 
             if email:
                 email_rows.setdefault(email, []).append(index)
@@ -969,11 +2147,38 @@ class AdminService:
         results = []
 
         for index, teacher in enumerate(teachers):
+            if not isinstance(teacher, dict):
+                results.append(
+                    {
+                        "row_number": index + 2,
+                        "full_name": "",
+                        "email": "",
+                        "phone_number": "",
+                        "main_subject": "",
+                        "main_subject_id": None,
+                        "subject_code": None,
+                        "errors": [
+                            "Dữ liệu dòng này không đúng định dạng."
+                        ],
+                        "is_valid": False,
+                    }
+                )
+                continue
+
             errors = []
 
             full_name = str(
                 teacher.get("full_name") or ""
             ).strip()
+
+            try:
+                row_number = int(
+                    teacher.get("row_number") or index + 2
+                )
+                if row_number < 2:
+                    raise ValueError
+            except (TypeError, ValueError):
+                row_number = index + 2
 
             email = str(
                 teacher.get("email") or ""
@@ -997,21 +2202,32 @@ class AdminService:
             # Kiểm tra email.
             if (
                 not email
-                or "@" not in email
-                or "." not in email.rsplit("@", 1)[-1]
+                or len(email) > 254
+                or email.count("@") != 1
                 or any(char.isspace() for char in email)
             ):
                 errors.append("Email không hợp lệ.")
             else:
-                if len(email_rows.get(email, [])) > 1:
-                    errors.append("Email bị trùng trong tệp Excel.")
+                local_part, domain = email.rsplit("@", 1)
 
-                if email in existing_emails:
-                    errors.append(
-                        "Email đã tồn tại trong hệ thống hoặc Supabase Auth."
-                    )
+                if (
+                    not local_part
+                    or len(local_part) > 64
+                    or not domain
+                    or "." not in domain
+                    or domain.startswith(".")
+                    or domain.endswith(".")
+                    or ".." in email
+                ):
+                    errors.append("Email không hợp lệ.")
+                else:
+                    if len(email_rows.get(email, [])) > 1:
+                        errors.append(
+                            "Email bị trùng trong tệp Excel."
+                        )
 
-            # Chuẩn hóa số điện thoại bị mất số 0 đầu trong Excel.
+
+            # Kiểm tra và chuẩn hóa số điện thoại.
             if len(phone_number) == 9:
                 phone_number = "0" + phone_number
 
@@ -1020,7 +2236,12 @@ class AdminService:
                 or not phone_number.startswith("0")
             ):
                 errors.append(
-                    "Số điện thoại phải có 10 chữ số và bắt đầu bằng số 0."
+                    "Số điện thoại phải có 10 chữ số "
+                    "và bắt đầu bằng số 0."
+                )
+            elif not phone_number.isdigit():
+                errors.append(
+                    "Số điện thoại chỉ được chứa chữ số."
                 )
 
             # Kiểm tra môn dạy chính.
@@ -1042,7 +2263,7 @@ class AdminService:
 
             results.append(
                 {
-                    "row_number": int(teacher.get("row_number") or index + 2),
+                    "row_number": row_number,
                     "full_name": full_name,
                     "email": email,
                     "phone_number": phone_number,
