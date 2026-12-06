@@ -1,10 +1,14 @@
-
 import time
+from datetime import date
 
 import streamlit as st
 
 from auth_service import AuthServiceError, SupabaseAuthService
 from admin_service import AdminService, AdminServiceError
+from public_lookup_service import (
+    PublicLookupService,
+    PublicLookupServiceError,
+)
 
 # --------------------------------------------------
 # 1. CẤU HÌNH GIAO DIỆN
@@ -73,6 +77,302 @@ def get_admin_service(auth_service):
             "Không thể khởi tạo dịch vụ quản trị."
         ) from exc
 
+def get_public_lookup_service():
+    """Khởi tạo dịch vụ tra cứu điểm công khai."""
+    try:
+        return PublicLookupService.from_streamlit_secrets(
+            st.secrets
+        )
+    except PublicLookupServiceError:
+        raise
+    except Exception as exc:
+        raise PublicLookupServiceError(
+            "Không thể khởi tạo dịch vụ tra cứu điểm."
+        ) from exc
+
+
+def render_student_summary(summary, title):
+    """Hiển thị kết quả tổng kết do RPC trả về."""
+    st.markdown(f"### {title}")
+
+    if not summary:
+        st.info("Chưa có dữ liệu tổng kết.")
+        return
+
+    columns = st.columns(5)
+
+    metrics = [
+        ("Điểm trung bình", "overall_average"),
+        ("Kết quả học tập", "learning_result"),
+        ("Kết quả rèn luyện", "conduct_result"),
+        ("Vắng có phép", "absences_excused"),
+        ("Vắng không phép", "absences_unexcused"),
+    ]
+
+    for column, (label, key) in zip(columns, metrics):
+        value = summary.get(key)
+        column.metric(
+            label,
+            value if value is not None else "—",
+        )
+
+
+def render_public_lookup_result(result):
+    """Hiển thị kết quả tra cứu điểm học sinh."""
+
+    student = result.get("student") or {}
+    academic_year = result.get("academic_year") or {}
+
+    st.success("Tra cứu thông tin học sinh thành công.")
+
+    st.markdown("### THÔNG TIN HỌC SINH")
+
+    col1, col2 = st.columns(2)
+
+    col1.write(
+        f"**Họ và tên:** "
+        f"{student.get('full_name') or '—'}"
+    )
+
+    col2.write(
+        f"**Lớp:** "
+        f"{student.get('class_name') or '—'}"
+    )
+
+    st.write(
+        f"**Năm học:** "
+        f"{academic_year.get('display_name') or '—'}"
+    )
+
+    # --------------------------------------------------
+    # TỔNG KẾT CẢ NĂM
+    # --------------------------------------------------
+
+    summaries = result.get("summaries") or []
+
+    annual_summary = next(
+        (
+            item for item in summaries
+            if item.get("period_type") == "annual"
+        ),
+        None,
+    )
+
+    render_student_summary(
+        annual_summary,
+        "TỔNG KẾT CẢ NĂM",
+    )
+
+    st.divider()
+
+    # --------------------------------------------------
+    # CHỌN HỌC KỲ
+    # --------------------------------------------------
+
+    semesters = result.get("semesters") or []
+
+    semester_options = [
+        item for item in semesters
+        if isinstance(item, dict)
+        and item.get("semester_no") is not None
+    ]
+
+    semester_options.sort(
+        key=lambda item: int(item["semester_no"])
+    )
+
+    if not semester_options:
+        st.info("Năm học hiện tại chưa có dữ liệu học kỳ.")
+        return
+
+    semester_labels = {
+        int(item["semester_no"]): item.get(
+            "semester_name",
+            f"Học kỳ {item['semester_no']}",
+        )
+        for item in semester_options
+    }
+
+    selected_semester_no = st.radio(
+        "Chọn học kỳ",
+        options=list(semester_labels.keys()),
+        format_func=lambda value: semester_labels[value],
+        horizontal=True,
+        key="public_lookup_selected_semester",
+    )
+
+    # --------------------------------------------------
+    # TỔNG KẾT HỌC KỲ
+    # --------------------------------------------------
+
+    semester_summary = next(
+        (
+            item for item in summaries
+            if item.get("period_type") == "semester"
+            and item.get("semester_no") is not None
+            and int(item["semester_no"]) == selected_semester_no
+        ),
+        None,
+    )
+
+    render_student_summary(
+        semester_summary,
+        f"TỔNG KẾT {semester_labels[selected_semester_no].upper()}",
+    )
+
+    st.divider()
+
+    # --------------------------------------------------
+    # KẾT QUẢ CÁC MÔN HỌC
+    # --------------------------------------------------
+
+    st.markdown("### KẾT QUẢ HỌC TẬP CÁC MÔN")
+
+    subjects = result.get("subjects") or []
+
+    subject_has_data = False
+
+    for subject in subjects:
+        subject_name = subject.get("subject_name") or "Chưa xác định"
+        components = subject.get("components") or []
+        grades = subject.get("grades") or []
+
+        semester_grades = [
+            grade for grade in grades
+            if grade.get("period_type") == "semester"
+            and grade.get("semester_no") is not None
+            and int(grade["semester_no"]) == selected_semester_no
+        ]
+
+        rows = []
+
+        if semester_grades:
+            subject_has_data = True
+
+            for grade in semester_grades:
+                rows.append(
+                    {
+                        "Thành phần đánh giá": (
+                            grade.get("component_name")
+                            or grade.get("component_code")
+                            or "—"
+                        ),
+                        "Loại đánh giá": (
+                            grade.get("component_type") or "—"
+                        ),
+                        "Điểm": (
+                            grade.get("score")
+                            if grade.get("score") is not None
+                            else "—"
+                        ),
+                    }
+                )
+
+        else:
+            for component in components:
+                rows.append(
+                    {
+                        "Thành phần đánh giá": (
+                            component.get("component_name")
+                            or component.get("component_code")
+                            or "—"
+                        ),
+                        "Loại đánh giá": (
+                            component.get("component_type") or "—"
+                        ),
+                        "Điểm": "—",
+                    }
+                )
+
+        with st.expander(subject_name, expanded=False):
+            if rows:
+                st.dataframe(
+                    rows,
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.info("Chưa có dữ liệu đánh giá môn học.")
+
+    if not subject_has_data:
+        st.info(
+            "Chưa có điểm học kỳ được cập nhật "
+            "cho các môn học."
+        )
+
+    # --------------------------------------------------
+    # NHẬN XÉT, ĐÁNH GIÁ MÔN HỌC
+    # --------------------------------------------------
+
+    comments = result.get("subject_comments") or []
+
+    semester_comments = [
+        item for item in comments
+        if item.get("semester_no") is not None
+        and int(item["semester_no"]) == selected_semester_no
+    ]
+
+    st.divider()
+    st.markdown("### NHẬN XÉT, ĐÁNH GIÁ MÔN HỌC")
+
+    if semester_comments:
+        st.dataframe(
+            [
+                {
+                    "Môn học": item.get("subject_name") or "—",
+                    "Lần đánh giá": item.get("assessment_code") or "—",
+                    "Kết quả": item.get("result") or "—",
+                    "Nhận xét": item.get("note") or "—",
+                }
+                for item in semester_comments
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info(
+            "Chưa có nhận xét, đánh giá môn học "
+            "trong học kỳ này."
+        )
+
+    # --------------------------------------------------
+    # ĐIỂM TỔNG KẾT MÔN CẢ NĂM (NẾU CÓ)
+    # --------------------------------------------------
+
+    annual_grade_rows = []
+
+    for subject in subjects:
+        for grade in subject.get("grades") or []:
+            if grade.get("period_type") == "annual":
+                annual_grade_rows.append(
+                    {
+                        "Môn học": (
+                            subject.get("subject_name") or "—"
+                        ),
+                        "Thành phần đánh giá": (
+                            grade.get("component_name")
+                            or grade.get("component_code")
+                            or "—"
+                        ),
+                        "Điểm": (
+                            grade.get("score")
+                            if grade.get("score") is not None
+                            else "—"
+                        ),
+                    }
+                )
+
+    if annual_grade_rows:
+        with st.expander(
+            "XEM ĐIỂM TỔNG KẾT MÔN CẢ NĂM",
+            expanded=False,
+        ):
+            st.dataframe(
+                annual_grade_rows,
+                use_container_width=True,
+                hide_index=True,
+            )
+
 # --------------------------------------------------
 # 3. KHỞI TẠO TRẠNG THÁI
 # --------------------------------------------------
@@ -110,22 +410,125 @@ def refresh_auth_if_needed(auth_service):
 
 
 # --------------------------------------------------
-# 5. KHỞI TẠO AUTH SERVICE
+# 5. TRA CỨU ĐIỂM CÔNG KHAI
 # --------------------------------------------------
 
-try:
-    auth_service = get_auth_service()
-except AuthServiceError as exc:
-    st.error(str(exc))
-    st.stop()
+if "public_lookup_result" not in st.session_state:
+    st.session_state["public_lookup_result"] = None
 
-try:
-    admin_service = get_admin_service(auth_service)
-except AdminServiceError as exc:
-    st.error(str(exc))
-    st.stop()
+if "public_lookup_message" not in st.session_state:
+    st.session_state["public_lookup_message"] = None
 
-# Xử lý liên kết khôi phục mật khẩu từ email
+st.subheader("🔎 TRA CỨU KẾT QUẢ HỌC TẬP")
+
+st.write(
+    "Nhập mã học sinh và ngày sinh để tra cứu kết quả "
+    "học tập trong năm học hiện tại."
+)
+
+with st.form("public_lookup_form"):
+    student_code = st.text_input(
+        "Mã học sinh",
+        placeholder="Nhập mã học sinh",
+    )
+
+    date_of_birth = st.date_input(
+        "Ngày sinh",
+        value=None,
+        min_value=date(1900, 1, 1),
+        max_value=date.today(),
+        format="DD/MM/YYYY",
+    )
+
+    submitted_lookup = st.form_submit_button(
+        "🔍 TRA CỨU ĐIỂM",
+        use_container_width=True,
+        type="primary",
+    )
+
+if submitted_lookup:
+    # Xóa kết quả cũ trước mỗi lần tra cứu mới.
+    st.session_state["public_lookup_result"] = None
+    st.session_state["public_lookup_message"] = None
+
+    if not student_code or not student_code.strip():
+        st.session_state["public_lookup_message"] = (
+            "Vui lòng nhập mã học sinh."
+        )
+
+    elif date_of_birth is None:
+        st.session_state["public_lookup_message"] = (
+            "Vui lòng chọn ngày sinh."
+        )
+
+    else:
+        try:
+            public_lookup_service = get_public_lookup_service()
+
+            with st.spinner("Đang tra cứu kết quả học tập..."):
+                lookup_result = (
+                    public_lookup_service.lookup_student(
+                        student_code,
+                        date_of_birth,
+                    )
+                )
+
+            st.session_state["public_lookup_result"] = lookup_result
+
+        except PublicLookupServiceError as exc:
+            st.session_state["public_lookup_message"] = str(exc)
+
+        except Exception:
+            st.session_state["public_lookup_message"] = (
+                "Đã xảy ra lỗi trong quá trình tra cứu. "
+                "Vui lòng thử lại sau."
+            )
+
+# Hiển thị thông báo tra cứu.
+lookup_message = st.session_state.get(
+    "public_lookup_message"
+)
+
+if lookup_message:
+    st.error(lookup_message)
+
+# Hiển thị kết quả tra cứu.
+lookup_result = st.session_state.get(
+    "public_lookup_result"
+)
+
+if lookup_result:
+    lookup_status = lookup_result.get("status")
+
+    if lookup_status == "success":
+        render_public_lookup_result(lookup_result)
+
+    elif lookup_status == "invalid_credentials":
+        st.error(
+            "Không tìm thấy thông tin học sinh phù hợp. "
+            "Vui lòng kiểm tra lại mã học sinh và ngày sinh."
+        )
+
+    elif lookup_status == "rate_limited":
+        st.warning(
+            "Bạn đã thực hiện quá số lượt tra cứu cho phép. "
+            "Vui lòng chờ trước khi thử lại."
+        )
+
+    else:
+        st.error(
+            "Không thể xác định kết quả tra cứu. "
+            "Vui lòng thử lại sau."
+        )
+
+st.caption("© THPT Tân Châu")
+
+st.divider()
+
+# --------------------------------------------------
+# 6. XỬ LÝ LIÊN KẾT KHÔI PHỤC MẬT KHẨU / MỜI TÀI KHOẢN
+# --------------------------------------------------
+
 if "recovery_mode" not in st.session_state:
     st.session_state["recovery_mode"] = False
 
@@ -135,13 +538,17 @@ if "recovery_error" not in st.session_state:
 token_hash = st.query_params.get("token_hash")
 recovery_type = st.query_params.get("type")
 
+auth_service = None
 
+# Xác minh token khi người dùng mở liên kết từ email.
 if (
     token_hash
     and recovery_type in {"recovery", "invite"}
     and not st.session_state["recovery_mode"]
 ):
     try:
+        auth_service = get_auth_service()
+
         action_text = (
             "xác minh lời mời tài khoản..."
             if recovery_type == "invite"
@@ -155,43 +562,27 @@ if (
             )
 
         save_auth_session(recovery_session)
+
         st.session_state["recovery_mode"] = True
         st.session_state["recovery_type"] = recovery_type
+
         st.query_params.clear()
 
     except AuthServiceError as exc:
         st.session_state["recovery_error"] = str(exc)
         st.query_params.clear()
 
-refresh_auth_if_needed(auth_service)
-access_token = st.session_state.get("auth_access_token")
-
-if access_token and not st.session_state.get("recovery_mode"):
-    try:
-        admin_service.verify_active_user(access_token)
-
-    except AdminServiceError as exc:
-        clear_auth_session()
-        st.session_state["auth_notice"] = str(exc)
-        st.rerun()
-
-# --------------------------------------------------
-# 6. HIỂN THỊ THÔNG BÁO
-# --------------------------------------------------
-
-notice = st.session_state.pop("auth_notice", None)
-
-if notice:
-    st.info(notice)
-
-
-# --------------------------------------------------
-# 7. GIAO DIỆN ĐĂNG NHẬP
-# --------------------------------------------------
-
-# Giao diện đặt lại mật khẩu
+# Giao diện đặt lại mật khẩu.
 if st.session_state.get("recovery_mode"):
-    st.subheader("Đặt lại mật khẩu")
+
+    st.subheader("🔐 ĐẶT LẠI MẬT KHẨU")
+
+    if auth_service is None:
+        try:
+            auth_service = get_auth_service()
+        except AuthServiceError as exc:
+            st.error(str(exc))
+            st.stop()
 
     with st.form("reset_password_form"):
         new_password = st.text_input(
@@ -218,18 +609,24 @@ if st.session_state.get("recovery_mode"):
     if submitted:
         if len(new_password) < 8:
             st.error("Mật khẩu mới phải có ít nhất 8 ký tự.")
+
         elif new_password != confirm_password:
             st.error("Mật khẩu xác nhận không khớp.")
+
         else:
             try:
                 with st.spinner("Đang cập nhật mật khẩu..."):
                     auth_service.update_password(
-                        st.session_state.get("auth_access_token", ""),
+                        st.session_state.get(
+                            "auth_access_token",
+                            "",
+                        ),
                         new_password,
                     )
 
                 clear_auth_session()
                 st.session_state["recovery_mode"] = False
+
                 if st.session_state.get("recovery_type") == "invite":
                     st.session_state["auth_notice"] = (
                         "Kích hoạt tài khoản thành công. "
@@ -242,53 +639,117 @@ if st.session_state.get("recovery_mode"):
                     )
 
                 st.session_state.pop("recovery_type", None)
+
                 st.rerun()
 
             except AuthServiceError as exc:
                 st.error(str(exc))
 
-    st.caption("© THPT Tân Châu")
     st.stop()
+
+# Hiển thị lỗi xác minh liên kết nếu có.
+if st.session_state.get("recovery_error"):
+    st.error(st.session_state.pop("recovery_error"))
+
+# --------------------------------------------------
+# 7. ĐĂNG NHẬP GIÁO VIÊN / QUẢN TRỊ VIÊN
+# --------------------------------------------------
 
 access_token = st.session_state.get("auth_access_token")
 
+# Chỉ khởi tạo AuthService khi đã có phiên đăng nhập.
+if access_token:
+    try:
+        auth_service = get_auth_service()
+
+    except AuthServiceError as exc:
+        st.error(str(exc))
+        st.stop()
+
+    refresh_auth_if_needed(auth_service)
+
+    # Token có thể đã bị xóa nếu làm mới phiên thất bại.
+    access_token = st.session_state.get("auth_access_token")
+
 if not access_token:
 
-    st.subheader("Đăng nhập hệ thống")
+    st.subheader("🔐 KHU VỰC GIÁO VIÊN VÀ QUẢN TRỊ VIÊN")
 
-    with st.form("login_form"):
-        email = st.text_input(
-            "Email",
-            placeholder="Nhập email tài khoản",
-        )
+    notice = st.session_state.pop("auth_notice", None)
 
-        password = st.text_input(
-            "Mật khẩu",
-            type="password",
-            placeholder="Nhập mật khẩu",
-        )
+    if notice:
+        st.info(notice)
 
-        submitted = st.form_submit_button(
-            "Đăng nhập",
-            use_container_width=True,
-            type="primary",
-        )
+    with st.expander(
+        "ĐĂNG NHẬP HỆ THỐNG",
+        expanded=False,
+    ):
+        with st.form("login_form"):
+            email = st.text_input(
+                "Email",
+                placeholder="Nhập email tài khoản",
+            )
 
-    if submitted:
-        try:
-            with st.spinner("Đang xác thực tài khoản..."):
-                session = auth_service.sign_in(email, password)
+            password = st.text_input(
+                "Mật khẩu",
+                type="password",
+                placeholder="Nhập mật khẩu",
+            )
 
-            save_auth_session(session)
+            submitted = st.form_submit_button(
+                "Đăng nhập",
+                use_container_width=True,
+                type="primary",
+            )
 
-            st.success("Đăng nhập thành công!")
-            st.rerun()
+        if submitted:
+            try:
+                # Chỉ khởi tạo AuthService khi người dùng đăng nhập.
+                if auth_service is None:
+                    auth_service = get_auth_service()
 
-        except AuthServiceError as exc:
-            st.error(str(exc))
+                with st.spinner("Đang xác thực tài khoản..."):
+                    session = auth_service.sign_in(
+                        email,
+                        password,
+                    )
 
-    st.caption("© THPT Tân Châu")
+                save_auth_session(session)
+
+                st.success("Đăng nhập thành công!")
+                st.rerun()
+
+            except AuthServiceError as exc:
+                st.error(str(exc))
+
     st.stop()
+
+# --------------------------------------------------
+# 7.1. KHỞI TẠO DỊCH VỤ QUẢN TRỊ SAU ĐĂNG NHẬP
+# --------------------------------------------------
+
+notice = st.session_state.pop("auth_notice", None)
+
+if notice:
+    st.info(notice)
+
+try:
+    admin_service = get_admin_service(auth_service)
+
+except AdminServiceError as exc:
+    st.error(str(exc))
+    st.stop()
+
+# Kiểm tra tài khoản còn hoạt động.
+try:
+    admin_service.verify_active_user(access_token)
+
+except AdminServiceError as exc:
+    clear_auth_session()
+
+    st.session_state["auth_notice"] = str(exc)
+    st.rerun()
+
 
 # --------------------------------------------------
 # 8. GIAO DIỆN SAU ĐĂNG NHẬP
