@@ -7,6 +7,7 @@ import hashlib
 import httpx
 import json
 import openpyxl
+from collections import Counter
 
 from dataclasses import dataclass
 from typing import Any, Mapping
@@ -207,6 +208,517 @@ class AdminService:
 
         return user_id
         
+    @staticmethod
+    def _parse_student_excel_date(value: Any) -> str | None:
+        """Convert an Excel date or DD/MM/YYYY text to ISO YYYY-MM-DD."""
+        from datetime import date, datetime
+
+        if isinstance(value, datetime):
+            parsed = value.date()
+        elif isinstance(value, date):
+            parsed = value
+        elif isinstance(value, str):
+            raw = value.strip()
+            parsed = None
+            for date_format in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"):
+                try:
+                    parsed = datetime.strptime(raw, date_format).date()
+                    break
+                except ValueError:
+                    continue
+            if parsed is None:
+                return None
+        else:
+            return None
+
+        return parsed.isoformat()
+
+    def read_student_excel(self, uploaded_file) -> list[dict[str, Any]]:
+        """Read the official student workbook without changing database data."""
+        workbook = None
+        required_headers = {
+            "Mã học sinh": "student_code",
+            "Họ tên": "full_name",
+            "Ngày sinh": "date_of_birth",
+            "Lớp": "class_name",
+            "Giới tính": "gender",
+        }
+
+        try:
+            uploaded_file.seek(0)
+            workbook = openpyxl.load_workbook(
+                uploaded_file,
+                read_only=True,
+                data_only=True,
+            )
+            worksheet = workbook.active
+            header_values = next(
+                worksheet.iter_rows(min_row=1, max_row=1, values_only=True),
+                None,
+            )
+            if not header_values:
+                raise AdminServiceError("Tệp Excel không có dòng tiêu đề.")
+
+            header_map = {
+                " ".join(str(value or "").replace("\n", " ").split()): index
+                for index, value in enumerate(header_values)
+            }
+            missing_headers = [
+                header for header in required_headers
+                if header not in header_map
+            ]
+            if missing_headers:
+                raise AdminServiceError(
+                    "Tệp Excel thiếu cột bắt buộc: "
+                    + ", ".join(missing_headers)
+                    + "."
+                )
+
+            students: list[dict[str, Any]] = []
+            for row_number, values in enumerate(
+                worksheet.iter_rows(min_row=2, values_only=True),
+                start=2,
+            ):
+                if not values or not any(
+                    value is not None and str(value).strip()
+                    for value in values
+                ):
+                    continue
+
+                def cell(header: str) -> Any:
+                    index = header_map[header]
+                    return values[index] if index < len(values) else None
+
+                code_value = cell("Mã học sinh")
+                if isinstance(code_value, bool):
+                    student_code = ""
+                elif isinstance(code_value, int):
+                    student_code = str(code_value)
+                elif isinstance(code_value, float) and code_value.is_integer():
+                    student_code = str(int(code_value))
+                else:
+                    student_code = str(code_value or "").strip()
+
+                full_name = str(cell("Họ tên") or "").strip()
+                class_name = str(cell("Lớp") or "").strip().upper()
+                gender_raw = str(cell("Giới tính") or "").strip()
+                gender_key = gender_raw.casefold()
+                gender = {"nam": "Nam", "nữ": "Nữ"}.get(
+                    gender_key,
+                    gender_raw,
+                )
+                dob_iso = self._parse_student_excel_date(cell("Ngày sinh"))
+
+                read_errors = []
+                if dob_iso is None:
+                    read_errors.append(
+                        "Ngày sinh không hợp lệ; cần định dạng DD/MM/YYYY hoặc ô ngày Excel."
+                    )
+
+                students.append(
+                    {
+                        "row_number": row_number,
+                        "student_code": student_code,
+                        "full_name": full_name,
+                        "date_of_birth": dob_iso or "",
+                        "class_name": class_name,
+                        "gender": gender,
+                        "_read_errors": read_errors,
+                    }
+                )
+
+            if not students:
+                raise AdminServiceError("Tệp Excel không có dữ liệu học sinh.")
+            return students
+
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể đọc tệp Excel danh sách học sinh."
+            ) from exc
+        finally:
+            if workbook is not None:
+                workbook.close()
+
+    @staticmethod
+    def _student_import_result(
+        rows: list[dict[str, Any]],
+        global_errors: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Build a stable preview response for the Streamlit interface."""
+        errors_by_row = [row for row in rows if row.get("errors")]
+        return {
+            "academic_year": "2026-2027",
+            "total_rows": len(rows),
+            "valid_rows": len(rows) - len(errors_by_row),
+            "error_rows": len(errors_by_row),
+            "global_errors": list(global_errors or []),
+            "can_import": not errors_by_row and not global_errors,
+            "rows": rows,
+        }
+
+    def validate_student_list(
+        self,
+        access_token: str,
+        students: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Validate student rows and current year/class/student conflicts; no writes."""
+        self.verify_admin(access_token)
+
+        if not isinstance(students, list) or not students:
+            raise AdminServiceError("Danh sách học sinh không có dữ liệu.")
+        if len(students) > 2000:
+            raise AdminServiceError("Mỗi lần nhập chỉ hỗ trợ tối đa 2.000 học sinh.")
+
+        from datetime import date, datetime
+        import re
+
+        normalized_rows: list[dict[str, Any]] = []
+        code_indices: dict[str, list[int]] = {}
+        class_pattern = re.compile(r"^(10|11|12)A([1-9]|1[0-5])$")
+
+        for index, source in enumerate(students):
+            if not isinstance(source, dict):
+                source = {}
+            errors = list(source.get("_read_errors") or [])
+            row_number = source.get("row_number", index + 2)
+            try:
+                row_number = int(row_number)
+                if row_number < 2:
+                    raise ValueError
+            except (TypeError, ValueError):
+                row_number = index + 2
+                errors.append("Số thứ tự dòng Excel không hợp lệ.")
+
+            student_code = str(source.get("student_code") or "").strip()
+            full_name = " ".join(str(source.get("full_name") or "").split())
+            dob = str(source.get("date_of_birth") or "").strip()
+            class_name = str(source.get("class_name") or "").strip().upper()
+            gender_raw = str(source.get("gender") or "").strip()
+            gender = {"nam": "Nam", "nữ": "Nữ"}.get(
+                gender_raw.casefold(), gender_raw
+            )
+
+            if not re.fullmatch(r"[0-9]{10}", student_code):
+                errors.append("Mã học sinh phải gồm đúng 10 chữ số.")
+            else:
+                code_indices.setdefault(student_code, []).append(index)
+
+            if not full_name:
+                errors.append("Chưa có họ và tên.")
+            elif len(full_name) > 150:
+                errors.append("Họ tên vượt quá độ dài cho phép.")
+
+            try:
+                parsed_dob = datetime.strptime(dob, "%Y-%m-%d").date()
+                if parsed_dob < date(1900, 1, 1) or parsed_dob > date.today():
+                    errors.append("Ngày sinh nằm ngoài khoảng cho phép.")
+            except ValueError:
+                errors.append("Ngày sinh không hợp lệ.")
+
+            if not class_pattern.fullmatch(class_name):
+                errors.append("Tên lớp không đúng định dạng khối 10, 11 hoặc 12.")
+
+            if gender not in {"Nam", "Nữ"}:
+                errors.append("Giới tính chỉ được là Nam hoặc Nữ.")
+
+            normalized_rows.append(
+                {
+                    "row_number": row_number,
+                    "student_code": student_code,
+                    "full_name": full_name,
+                    "date_of_birth": dob,
+                    "class_name": class_name,
+                    "gender": gender,
+                    "errors": errors,
+                    "action": "Chờ đối chiếu Supabase",
+                }
+            )
+
+        for code, indexes in code_indices.items():
+            if len(indexes) > 1:
+                for index in indexes:
+                    normalized_rows[index]["errors"].append(
+                        "Mã học sinh bị trùng trong tệp Excel."
+                    )
+
+        all_input_classes = {
+            row["class_name"] for row in normalized_rows
+            if row["class_name"]
+        }
+        if len(all_input_classes) != 40:
+            global_error = (
+                "Danh sách phải bao phủ đủ 40 lớp; hiện có "
+                f"{len(all_input_classes)} lớp khác nhau."
+            )
+            return self._student_import_result(normalized_rows, [global_error])
+
+        if any(row["errors"] for row in normalized_rows):
+            return self._student_import_result(normalized_rows)
+
+        # Confirm exactly one active year and that it is 2026-2027.
+        try:
+            year_response = (
+                self.db.table("academic_years")
+                .select("id, year_code, display_name")
+                .eq("is_active", True)
+                .limit(2)
+                .execute()
+            )
+            active_years = year_response.data or []
+            if len(active_years) != 1 or active_years[0].get("year_code") != "2026-2027":
+                return self._student_import_result(
+                    normalized_rows,
+                    ["Cơ sở dữ liệu phải có đúng một năm học đang hoạt động là 2026-2027."],
+                )
+            year_id = str(active_years[0]["id"])
+
+            class_response = (
+                self.db.table("classes")
+                .select("id, class_name, grade_level, capacity, is_active")
+                .eq("academic_year_id", year_id)
+                .eq("is_active", True)
+                .order("class_name")
+                .execute()
+            )
+            active_classes = class_response.data or []
+            if len(active_classes) != 40:
+                return self._student_import_result(
+                    normalized_rows,
+                    [f"Năm học 2026-2027 cần đúng 40 lớp đang hoạt động; hiện có {len(active_classes)} lớp."],
+                )
+
+            classes_by_name: dict[str, dict[str, Any]] = {}
+            for class_row in active_classes:
+                name = str(class_row.get("class_name") or "").strip().upper()
+                if name in classes_by_name:
+                    return self._student_import_result(
+                        normalized_rows,
+                        [f"Tên lớp {name} bị trùng trong Supabase."],
+                    )
+                classes_by_name[name] = class_row
+
+            class_counts = Counter(row["class_name"] for row in normalized_rows)
+            missing_classes = sorted(all_input_classes - set(classes_by_name))
+            extra_classes = sorted(set(classes_by_name) - all_input_classes)
+            if missing_classes or extra_classes:
+                details = []
+                if missing_classes:
+                    details.append("Thiếu lớp trong Supabase: " + ", ".join(missing_classes))
+                if extra_classes:
+                    details.append("Lớp đang hoạt động không có trong file: " + ", ".join(extra_classes))
+                return self._student_import_result(normalized_rows, details)
+
+            for row in normalized_rows:
+                class_row = classes_by_name[row["class_name"]]
+                expected_grade = int(row["class_name"][:2])
+                if int(class_row.get("grade_level") or 0) != expected_grade:
+                    row["errors"].append("Khối của lớp trong Supabase không khớp tên lớp.")
+                if class_row.get("capacity") is None:
+                    row["errors"].append("Lớp chưa được thiết lập sức chứa.")
+                row["_class_id"] = str(class_row["id"])
+
+            # Fetch matching student profiles in small IN-lists.
+            codes = [row["student_code"] for row in normalized_rows]
+            existing_students: dict[str, dict[str, Any]] = {}
+            for start in range(0, len(codes), 200):
+                code_chunk = codes[start:start + 200]
+                response = (
+                    self.db.table("students")
+                    .select("id, student_code, full_name, date_of_birth, gender, is_active")
+                    .in_("student_code", code_chunk)
+                    .execute()
+                )
+                for record in response.data or []:
+                    existing_students[str(record.get("student_code"))] = record
+
+            # Fetch enrollment rows for matching existing profiles.
+            existing_ids = [str(row["id"]) for row in existing_students.values()]
+            enrollments_by_student: dict[str, dict[str, Any]] = {}
+            for start in range(0, len(existing_ids), 200):
+                id_chunk = existing_ids[start:start + 200]
+                response = (
+                    self.db.table("student_enrollments")
+                    .select("id, student_id, class_id, enrollment_status")
+                    .eq("academic_year_id", year_id)
+                    .in_("student_id", id_chunk)
+                    .execute()
+                )
+                for enrollment in response.data or []:
+                    enrollments_by_student[str(enrollment.get("student_id"))] = enrollment
+
+            # Read all current-year enrollments in pages for accurate class-capacity checks.
+            current_year_enrollments: list[dict[str, Any]] = []
+            offset = 0
+            page_size = 1000
+            while True:
+                response = (
+                    self.db.table("student_enrollments")
+                    .select("class_id, enrollment_status")
+                    .eq("academic_year_id", year_id)
+                    .range(offset, offset + page_size - 1)
+                    .execute()
+                )
+                page = response.data or []
+                current_year_enrollments.extend(page)
+                if len(page) < page_size:
+                    break
+                offset += page_size
+
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể đối chiếu danh sách học sinh với năm học, lớp và dữ liệu ghi danh trong Supabase."
+            ) from exc
+
+        current_counts: dict[str, int] = {str(c["id"]): 0 for c in active_classes}
+        for enrollment in current_year_enrollments:
+            if enrollment.get("enrollment_status") == "studying":
+                class_id = str(enrollment.get("class_id") or "")
+                if class_id in current_counts:
+                    current_counts[class_id] += 1
+
+        incoming_counts: dict[str, int] = {class_id: 0 for class_id in current_counts}
+        existing_student_count = 0
+        new_student_count = 0
+        existing_enrollment_count = 0
+        new_enrollment_count = 0
+
+        for row in normalized_rows:
+            code = row["student_code"]
+            class_row = classes_by_name[row["class_name"]]
+            class_id = str(class_row["id"])
+            existing = existing_students.get(code)
+            enrollment = enrollments_by_student.get(str(existing.get("id"))) if existing else None
+
+            if existing:
+                existing_student_count += 1
+                stored_dob = str(existing.get("date_of_birth") or "")[:10]
+                if existing.get("is_active") is not True:
+                    row["errors"].append("Hồ sơ học sinh đã tồn tại nhưng đang bị vô hiệu hóa.")
+                if str(existing.get("full_name") or "").strip() != row["full_name"]:
+                    row["errors"].append("Họ tên khác với hồ sơ học sinh đang có trong Supabase.")
+                if stored_dob != row["date_of_birth"]:
+                    row["errors"].append("Ngày sinh khác với hồ sơ học sinh đang có trong Supabase.")
+                stored_gender = existing.get("gender")
+                if stored_gender is not None and str(stored_gender) != row["gender"]:
+                    row["errors"].append("Giới tính khác với hồ sơ học sinh đang có trong Supabase.")
+                if not row["errors"]:
+                    row["action"] = "Giữ nguyên hồ sơ hiện có"
+            else:
+                new_student_count += 1
+                row["action"] = "Tạo hồ sơ học sinh mới"
+
+            if enrollment:
+                if str(enrollment.get("class_id")) != class_id or enrollment.get("enrollment_status") != "studying":
+                    row["errors"].append("Hồ sơ đã có ghi danh năm 2026-2027 nhưng lớp hoặc trạng thái không khớp.")
+                else:
+                    existing_enrollment_count += 1
+                    if not row["errors"]:
+                        row["action"] = "Giữ nguyên hồ sơ và ghi danh hiện có"
+            else:
+                new_enrollment_count += 1
+                incoming_counts[class_id] += 1
+                if not row["errors"]:
+                    row["action"] = (
+                        "Tạo ghi danh mới"
+                        if existing
+                        else "Tạo hồ sơ và ghi danh mới"
+                    )
+
+        class_summary = []
+        global_errors = []
+        for class_name in sorted(classes_by_name, key=lambda value: (int(value[:2]), int(value.split("A", 1)[1]))):
+            class_row = classes_by_name[class_name]
+            class_id = str(class_row["id"])
+            current_count = current_counts[class_id]
+            incoming_count = incoming_counts[class_id]
+            projected_count = current_count + incoming_count
+            capacity = int(class_row["capacity"])
+            class_summary.append(
+                {
+                    "Lớp": class_name,
+                    "Số học sinh trong Excel": class_counts.get(class_name, 0),
+                    "Đang ghi danh": current_count,
+                    "Sẽ ghi danh thêm": incoming_count,
+                    "Sĩ số sau nhập": projected_count,
+                    "Sức chứa": capacity,
+                    "Kết quả": "Đạt" if projected_count <= capacity else "Vượt sức chứa",
+                }
+            )
+            if projected_count > capacity:
+                global_errors.append(
+                    f"Lớp {class_name} sẽ có {projected_count}/{capacity} học sinh sau nhập, vượt sức chứa."
+                )
+
+        result = self._student_import_result(normalized_rows, global_errors)
+        result.update(
+            {
+                "active_classes": len(active_classes),
+                "new_students": new_student_count,
+                "existing_students": existing_student_count,
+                "new_enrollments": new_enrollment_count,
+                "existing_enrollments": existing_enrollment_count,
+                "class_summary": class_summary,
+                "payload_rows": [
+                    {
+                        "student_code": row["student_code"],
+                        "full_name": row["full_name"],
+                        "date_of_birth": row["date_of_birth"],
+                        "class_name": row["class_name"],
+                        "gender": row["gender"],
+                    }
+                    for row in normalized_rows
+                ],
+            }
+        )
+        return result
+
+    def import_students_2026_2027(
+        self,
+        access_token: str,
+        students: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Revalidate and atomically import profiles plus enrollments via the admin-only RPC."""
+        actor_id = self.verify_admin(access_token)
+        validation = self.validate_student_list(access_token, students)
+        if validation.get("can_import") is not True:
+            messages = list(validation.get("global_errors") or [])
+            for row in validation.get("rows") or []:
+                if row.get("errors"):
+                    messages.append(
+                        f"Dòng {row.get('row_number')}: " + "; ".join(row["errors"])
+                    )
+            message = " | ".join(messages[:8]) or "Danh sách học sinh chưa đạt kiểm tra."
+            raise AdminServiceError(
+                "Không thể nhập dữ liệu vì kết quả kiểm tra hiện tại không còn hợp lệ. "
+                + message
+            )
+
+        try:
+            response = self.db.rpc(
+                "rpc_import_students_2026_2027",
+                {
+                    "p_actor_id": actor_id,
+                    "p_rows": validation["payload_rows"],
+                },
+            ).execute()
+            payload = self._rpc_object(response.data, "import students 2026-2027")
+            if payload.get("success") is not True:
+                raise AdminServiceError(
+                    "RPC nhập học sinh không xác nhận thành công. Không nên chạy lại cho đến khi đối soát dữ liệu."
+                )
+            return payload
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể nhập danh sách học sinh. Giao dịch RPC đã bị từ chối hoặc rollback; "
+                "hãy kiểm tra log Supabase và đối soát dữ liệu trước khi thử lại."
+            ) from exc
+
     def list_users(self, access_token: str) -> list[ManagedUser]:
         """Return user profiles only after verifying admin permission."""
 

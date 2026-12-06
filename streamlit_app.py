@@ -3,6 +3,7 @@ from datetime import date
 
 import streamlit as st
 
+from student_import_ui import render_student_import_admin
 from auth_service import AuthServiceError, SupabaseAuthService
 from admin_service import AdminService, AdminServiceError
 from public_lookup_service import (
@@ -793,8 +794,10 @@ if access_token:
 # --------------------------------------------------
 
 if is_admin:
-    st.divider()
+    # NHẬP DANH SÁCH HỌC SINH NĂM HỌC 2026–2027
+    render_student_import_admin(admin_service, access_token)
 
+    st.divider()
     st.subheader("🔐 QUẢN TRỊ TÀI KHOẢN")
 
 
