@@ -800,6 +800,389 @@ if is_admin:
     st.divider()
     st.subheader("🔐 QUẢN TRỊ TÀI KHOẢN")
 
+    # --------------------------------------------------
+    # QUẢN LÝ PHÂN CÔNG GIÁO VIÊN BỘ MÔN
+    # --------------------------------------------------
+
+    with st.expander("🧑‍🏫 QUẢN LÝ PHÂN CÔNG GIÁO VIÊN BỘ MÔN", expanded=True):
+        st.caption(
+            "Phân công giáo viên theo lớp và môn học trong năm học đang hoạt động. "
+            "Chức năng này chỉ quản lý giáo viên bộ môn; không thay đổi giáo viên chủ nhiệm."
+        )
+        try:
+            assignment_data = admin_service.get_teacher_assignment_data(access_token)
+            assignment_year = assignment_data["academic_year"]
+            assignment_classes = assignment_data["classes"]
+            all_assignment_teachers = assignment_data["teachers"]
+            assignment_teachers = assignment_data["active_teachers"]
+            assignment_subjects = assignment_data["subjects"]
+            assignment_rows = [
+                item for item in assignment_data["assignments"]
+                if item.get("assignment_role") == "subject_teacher"
+            ]
+
+            st.info(
+                f"Năm học: **{assignment_year.get('display_name') or assignment_year.get('year_code')}** "
+                f"| {len(assignment_classes)} lớp đang hoạt động "
+                f"| {len(assignment_teachers)} giáo viên đang hoạt động "
+                f"| {len(assignment_subjects)} môn học đang hoạt động"
+            )
+
+            teacher_by_id = {str(x["id"]): x for x in all_assignment_teachers}
+            class_by_id = {str(x["id"]): x for x in assignment_classes}
+            subject_by_id = {str(x["id"]): x for x in assignment_subjects}
+            class_ids = [str(x["id"]) for x in assignment_classes]
+            teacher_ids = [str(x["id"]) for x in assignment_teachers]
+            subject_ids = [str(x["id"]) for x in assignment_subjects]
+
+            tab_manual, tab_excel, tab_current = st.tabs([
+                "➕ Phân công từng giáo viên",
+                "📥 Phân công từ Excel",
+                "📋 Danh sách phân công",
+            ])
+
+            with tab_manual:
+                st.markdown("#### Tạo hoặc kích hoạt phân công")
+                with st.form("teacher_subject_assignment_form"):
+                    selected_assignment_teacher = st.selectbox(
+                        "Giáo viên",
+                        options=teacher_ids,
+                        format_func=lambda value: (
+                            f"{teacher_by_id[value].get('full_name') or 'Chưa có họ tên'} "
+                            f"— {teacher_by_id[value].get('email')}"
+                        ),
+                        disabled=not teacher_ids,
+                    )
+                    selected_assignment_class = st.selectbox(
+                        "Lớp",
+                        options=class_ids,
+                        format_func=lambda value: (
+                            f"{class_by_id[value].get('class_name')} "
+                            f"(Khối {class_by_id[value].get('grade_level')})"
+                        ),
+                        disabled=not class_ids,
+                    )
+                    selected_assignment_subject = st.selectbox(
+                        "Môn học",
+                        options=subject_ids,
+                        format_func=lambda value: (
+                            f"{subject_by_id[value].get('subject_name')} "
+                            f"({subject_by_id[value].get('subject_code')})"
+                        ),
+                        disabled=not subject_ids,
+                    )
+                    submit_assignment = st.form_submit_button(
+                        "💾 Lưu phân công",
+                        type="primary",
+                        use_container_width=True,
+                        disabled=not (teacher_ids and class_ids and subject_ids),
+                    )
+                if submit_assignment:
+                    try:
+                        with st.spinner("Đang kiểm tra và lưu phân công..."):
+                            result = admin_service.manage_teacher_subject_assignment(
+                                access_token,
+                                action="assign",
+                                teacher_id=selected_assignment_teacher,
+                                class_id=selected_assignment_class,
+                                subject_id=selected_assignment_subject,
+                            )
+                        st.success(result.get("message") or "Đã cập nhật phân công.")
+                        st.rerun()
+                    except AdminServiceError as exc:
+                        st.error(str(exc))
+
+                active_assignments = [
+                    item for item in assignment_rows
+                    if item.get("is_active") is True
+                ]
+                st.divider()
+                st.markdown("#### Ngừng một phân công đang hoạt động")
+                assignment_options = [str(x["id"]) for x in active_assignments]
+                active_by_id = {str(x["id"]): x for x in active_assignments}
+                if assignment_options:
+                    selected_deactivate_id = st.selectbox(
+                        "Chọn phân công cần ngừng",
+                        options=assignment_options,
+                        format_func=lambda value: (
+                            f"{teacher_by_id.get(str(active_by_id[value].get('teacher_id')), {}).get('full_name', 'Không rõ giáo viên')} | "
+                            f"{class_by_id.get(str(active_by_id[value].get('class_id')), {}).get('class_name', 'Không rõ lớp')} | "
+                            f"{subject_by_id.get(str(active_by_id[value].get('subject_id')), {}).get('subject_name', 'Không rõ môn')}"
+                        ),
+                        key="deactivate_subject_assignment_choice",
+                    )
+                    selected_deactivate = active_by_id[selected_deactivate_id]
+                    # Mỗi phân công có một trạng thái xác nhận riêng.
+                    confirm_key = (
+                        f"confirm_deactivate_subject_assignment_{selected_deactivate_id}"
+                    )
+
+                    # Tự động bỏ xác nhận khi chuyển sang phân công khác.
+                    previous_selection_key = "previous_deactivate_subject_assignment_id"
+
+                    if st.session_state.get(previous_selection_key) != selected_deactivate_id:
+                        st.session_state[confirm_key] = False
+                        st.session_state[previous_selection_key] = selected_deactivate_id
+
+                    confirm_deactivate = st.checkbox(
+                        "Tôi xác nhận ngừng phân công đã chọn.",
+                        key=confirm_key,
+                    )
+                    if st.button(
+                        "⏹️ Ngừng phân công",
+                        disabled=not confirm_deactivate,
+                        use_container_width=True,
+                        key="deactivate_subject_assignment_button",
+                    ):
+                        try:
+                            with st.spinner("Đang ngừng phân công..."):
+                                result = admin_service.manage_teacher_subject_assignment(
+                                    access_token,
+                                    action="deactivate",
+                                    teacher_id=str(selected_deactivate["teacher_id"]),
+                                    class_id=str(selected_deactivate["class_id"]),
+                                    subject_id=str(selected_deactivate["subject_id"]),
+                                )
+                            st.success(result.get("message") or "Đã ngừng phân công.")
+                            # Đặt lại lựa chọn trước đó để tránh giữ xác nhận cũ.
+                            st.session_state[previous_selection_key] = None
+                            st.rerun()
+                        except AdminServiceError as exc:
+                            st.error(str(exc))
+                else:
+                    st.info("Năm học này chưa có phân công giáo viên bộ môn đang hoạt động.")
+
+            with tab_excel:
+                st.markdown("#### Cấu trúc tệp Excel")
+                st.write(
+                    "Tệp gồm đúng ba cột dữ liệu: **Email giáo viên**, **Lớp**, **Mã môn**. "
+                    "Mỗi dòng tương ứng một phân công. Ví dụ mã môn: TOAN, NGUVAN, TIENGANH, TINHOC."
+                )
+                from io import BytesIO
+                import openpyxl
+                template_buffer = BytesIO()
+                template_workbook = openpyxl.Workbook()
+                template_sheet = template_workbook.active
+                template_sheet.title = "PhanCong"
+                template_sheet.append(["Email giáo viên", "Lớp", "Mã môn"])
+                template_sheet.append(["giaovien@truong.edu.vn", "10A1", "TOAN"])
+                template_sheet.append(["giaovien@truong.edu.vn", "10A2", "TOAN"])
+                template_workbook.save(template_buffer)
+                template_workbook.close()
+                st.download_button(
+                    "⬇️ Tải tệp Excel mẫu",
+                    data=template_buffer.getvalue(),
+                    file_name="Mau_phan_cong_giao_vien.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                )
+
+                uploaded_assignment_file = st.file_uploader(
+                    "Chọn tệp Excel phân công giáo viên",
+                    type=["xlsx"],
+                    key="teacher_assignment_excel_upload",
+                )
+                if uploaded_assignment_file is not None:
+                    import hashlib
+                    assignment_file_hash = hashlib.sha256(
+                        uploaded_assignment_file.getvalue()
+                    ).hexdigest()
+                    previous_hash = st.session_state.get("teacher_assignment_file_hash")
+                    if assignment_file_hash != previous_hash:
+                        st.session_state["teacher_assignment_file_hash"] = assignment_file_hash
+                        st.session_state.pop("teacher_assignment_validation", None)
+                        st.session_state.pop("teacher_assignment_validation_hash", None)
+
+                    if st.button(
+                        "🔍 Kiểm tra và xem trước phân công",
+                        key="validate_teacher_assignment_excel",
+                        use_container_width=True,
+                    ):
+                        # Xóa kết quả xem trước cũ trước mỗi lần kiểm tra mới.
+                        previous_validation_hash = st.session_state.get(
+                            "teacher_assignment_validation_hash"
+                        )
+
+                        st.session_state.pop(
+                            "teacher_assignment_validation", None
+                        )
+                        st.session_state.pop(
+                            "teacher_assignment_validation_hash", None
+                        )
+
+                        if previous_validation_hash:
+                            st.session_state.pop(
+                                f"confirm_teacher_assignment_bulk_{previous_validation_hash}",
+                                None,
+                            )
+                        try:
+                            with st.spinner("Đang đọc Excel và đối chiếu dữ liệu Supabase..."):
+                                uploaded_assignment_file.seek(0)
+                                raw_assignment_rows = admin_service.read_teacher_assignment_excel(
+                                    uploaded_assignment_file
+                                )
+                                validation = admin_service.validate_teacher_assignment_rows(
+                                    access_token,
+                                    academic_year_id=str(assignment_year["id"]),
+                                    rows=raw_assignment_rows,
+                                )
+                            st.session_state[f"confirm_teacher_assignment_bulk_{assignment_file_hash}"] = False
+                            st.session_state["teacher_assignment_validation"] = validation
+                            st.session_state["teacher_assignment_validation_hash"] = assignment_file_hash
+                        except AdminServiceError as exc:
+                            st.error(str(exc))
+                else:
+                    # Xóa trạng thái xem trước khi người dùng bỏ tệp Excel.
+                    previous_file_hash = st.session_state.pop(
+                        "teacher_assignment_file_hash",
+                        None,
+                    )
+                    previous_validation_hash = st.session_state.pop(
+                        "teacher_assignment_validation_hash",
+                        None,
+                    )
+
+                    st.session_state.pop(
+                        "teacher_assignment_validation",
+                        None,
+                    )
+
+                    # Xóa trạng thái xác nhận của các bản xem trước cũ.
+                    for stale_hash in (
+                        previous_file_hash,
+                        previous_validation_hash,
+                    ):
+                        if isinstance(stale_hash, str) and stale_hash:
+                            st.session_state.pop(
+                                f"confirm_teacher_assignment_bulk_{stale_hash}",
+                                None,
+                            )
+
+                validation = st.session_state.get("teacher_assignment_validation")
+                validation_hash = st.session_state.get("teacher_assignment_validation_hash")
+
+                current_file_hash = st.session_state.get("teacher_assignment_file_hash")
+                current_year_id = str(assignment_year.get("id") or "")
+
+                validation_year = (
+                    validation.get("academic_year")
+                    if isinstance(validation, dict)
+                    else None
+                )
+                validation_year_id = (
+                    str(validation_year.get("id") or "")
+                    if isinstance(validation_year, dict)
+                    else ""
+                )
+
+                # Hủy kết quả xem trước nếu năm học đã thay đổi.
+                if (
+                    validation
+                    and validation_hash == current_file_hash
+                    and validation_year_id != current_year_id
+                ):
+                    st.warning(
+                        "Năm học đã thay đổi kể từ khi kiểm tra tệp Excel. "
+                        "Kết quả xem trước cũ đã bị hủy. Hãy kiểm tra lại tệp trước khi xác nhận."
+                    )
+                    st.session_state.pop("teacher_assignment_validation", None)
+                    st.session_state.pop("teacher_assignment_validation_hash", None)
+                    st.session_state.pop(
+                        f"confirm_teacher_assignment_bulk_{validation_hash}",
+                        None,
+                    )
+                    validation = None
+
+                if (
+                    validation
+                    and validation_hash == current_file_hash
+                    and validation_year_id == current_year_id
+                ):
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric("Tổng dòng", validation["total_rows"])
+                    m2.metric("Hợp lệ", validation["valid_rows"])
+                    m3.metric("Có lỗi", validation["error_rows"])
+                    st.dataframe(
+                        [
+                            {
+                                "Dòng Excel": item["row_number"],
+                                "Email giáo viên": item["teacher_email"],
+                                "Họ tên": item["teacher_name"],
+                                "Lớp": item["class_name"],
+                                "Mã môn": item["subject_code"],
+                                "Môn học": item["subject_name"],
+                                "Kết quả": item["status"],
+                                "Lỗi": "; ".join(item["errors"]),
+                            }
+                            for item in validation["rows"]
+                        ],
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                    if validation["can_commit"]:
+                        st.success("Tất cả dòng đều hợp lệ. Chưa có dữ liệu nào được ghi.")
+                        confirm_bulk_assignment = st.checkbox(
+                            f"Tôi xác nhận thực hiện {validation['valid_rows']} phân công cho năm học {assignment_year.get('year_code')}.",
+                            key=f"confirm_teacher_assignment_bulk_{validation_hash}",
+                        )
+                        if st.button(
+                            "🚀 XÁC NHẬN PHÂN CÔNG HÀNG LOẠT",
+                            type="primary",
+                            disabled=not confirm_bulk_assignment,
+                            use_container_width=True,
+                            key=f"commit_teacher_assignment_bulk_{validation_hash}",
+                        ):
+                            try:
+                                with st.spinner("Đang thực hiện phân công trong một giao dịch..."):
+                                    result = admin_service.commit_teacher_assignment_rows(
+                                        access_token,
+                                        academic_year_id=str(assignment_year["id"]),
+                                        assignments=validation["payload"],
+                                    )
+                                st.session_state.pop("teacher_assignment_validation", None)
+                                st.session_state.pop("teacher_assignment_validation_hash", None)
+                                st.success(
+                                    f"Đã xử lý {result.get('total_rows', validation['valid_rows'])} dòng phân công thành công."
+                                )
+                                st.rerun()
+                            except AdminServiceError as exc:
+                                st.error(str(exc))
+                    else:
+                        st.warning(
+                            "Còn dòng lỗi nên hệ thống không cho phép ghi dữ liệu. "
+                            "Hãy sửa tệp Excel rồi tải lên và kiểm tra lại."
+                        )
+
+            with tab_current:
+                st.markdown("#### Phân công giáo viên bộ môn trong năm học")
+                display_rows = []
+                for item in assignment_rows:
+                    teacher = teacher_by_id.get(str(item.get("teacher_id")), {})
+                    class_item = class_by_id.get(str(item.get("class_id")), {})
+                    subject_item = subject_by_id.get(str(item.get("subject_id")), {})
+                    display_rows.append({
+                        "Giáo viên": teacher.get("full_name") or teacher.get("email") or "Không rõ",
+                        "Email": teacher.get("email", ""),
+                        "Lớp": class_item.get("class_name", "Không rõ"),
+                        "Môn học": subject_item.get("subject_name", "Không rõ"),
+                        "Mã môn": subject_item.get("subject_code", ""),
+                        "Vai trò": item.get("assignment_role"),
+                        "Trạng thái": "Đang hoạt động" if item.get("is_active") is True else "Đã ngừng",
+                    })
+                if display_rows:
+                    st.dataframe(display_rows, use_container_width=True, hide_index=True)
+                    st.caption(
+                        f"Tổng {len(display_rows)} bản ghi; "
+                        f"{sum(1 for x in display_rows if x['Trạng thái'] == 'Đang hoạt động')} đang hoạt động."
+                    )
+                else:
+                    st.info("Chưa có bản ghi phân công giáo viên bộ môn trong năm học này.")
+
+        except AdminServiceError as exc:
+            st.error(str(exc))
+
+
+
 
     with st.expander("➕ TẠO TÀI KHOẢN GIÁO VIÊN"):
         try:

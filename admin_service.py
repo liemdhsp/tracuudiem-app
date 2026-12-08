@@ -208,6 +208,10 @@ class AdminService:
 
         return user_id
         
+    # --------------------------------------------------
+    # STUDENT IMPORT 2026-2027 (ADMIN ONLY / ATOMIC RPC)
+    # --------------------------------------------------
+
     @staticmethod
     def _parse_student_excel_date(value: Any) -> str | None:
         """Convert an Excel date or DD/MM/YYYY text to ISO YYYY-MM-DD."""
@@ -940,64 +944,43 @@ class AdminService:
         email: str,
         phone_number: str,
     ) -> None:
-        
-        """Update a teacher's profile and Auth email."""
-
+        """Update a teacher profile and Auth email with state reconciliation."""
         actor_id = self.verify_admin(access_token)
-
         target_user_id = (
-            target_user_id.strip()
-            if isinstance(target_user_id, str)
-            else ""
+            target_user_id.strip() if isinstance(target_user_id, str) else ""
         )
-
+        if not target_user_id:
+            raise AdminServiceError("Tài khoản giáo viên không hợp lệ.")
         if target_user_id == actor_id:
             raise AdminServiceError(
                 "Không thể chỉnh sửa thông tin tài khoản đang đăng nhập."
             )
 
-        full_name = (
-            full_name.strip()
-            if isinstance(full_name, str)
-            else ""
-        )
-        email = (
-            email.strip().lower()
-            if isinstance(email, str)
-            else ""
-        )
-
-        # Chuẩn hóa và kiểm tra số điện thoại.
+        full_name = full_name.strip() if isinstance(full_name, str) else ""
+        email = email.strip().lower() if isinstance(email, str) else ""
         phone_number = (
-            "".join(
-                char for char in phone_number
-                if char.isdigit()
-            )
+            "".join(char for char in phone_number if char.isdigit())
             if isinstance(phone_number, str)
             else ""
         )
-
+        if not full_name:
+            raise AdminServiceError("Vui lòng nhập họ và tên giáo viên.")
+        if (
+            not email
+            or email.count("@") != 1
+            or len(email) > 254
+            or any(char.isspace() for char in email)
+        ):
+            raise AdminServiceError("Địa chỉ email không hợp lệ.")
         if phone_number and (
-            len(phone_number) != 10
-            or not phone_number.startswith("0")
+            len(phone_number) != 10 or not phone_number.startswith("0")
         ):
             raise AdminServiceError(
                 "Số điện thoại phải có 10 chữ số và bắt đầu bằng số 0."
             )
 
-        if not target_user_id:
-            raise AdminServiceError("Tài khoản giáo viên không hợp lệ.")
-
-        if not full_name:
-            raise AdminServiceError("Vui lòng nhập họ và tên giáo viên.")
-
-        if (
-            not email
-            or "@" not in email
-            or any(char.isspace() for char in email)
-        ):
-            raise AdminServiceError("Địa chỉ email không hợp lệ.")
-
+        # Read-only lookup: an error here has no write side-effect and must not
+        # enter a rollback path. This also avoids using variables before they exist.
         try:
             target_response = (
                 self.db.table("user_profiles")
@@ -1007,155 +990,20 @@ class AdminService:
                 .execute()
             )
         except Exception as exc:
-            # Đọc lại hồ sơ để xác định UPDATE đã được Supabase
-            # thực hiện hay chưa trước khi quyết định rollback Auth.
-            try:
-                verify_profile_response = (
-                    self.db.table("user_profiles")
-                    .select("id, full_name, email, phone_number")
-                    .eq("id", target_user_id)
-                    .limit(1)
-                    .execute()
-                )
-                current_profiles = verify_profile_response.data or []
-
-            except Exception as verify_profile_exc:
-                raise AdminServiceError(
-                    "Không thể xác minh kết quả cập nhật hồ sơ. "
-                    "Chưa thực hiện rollback email Auth để tránh "
-                    "làm hai hệ thống không đồng bộ. "
-                    "Cần kiểm tra thủ công trước khi thao tác tiếp."
-                ) from verify_profile_exc
-
-            if not current_profiles:
-                raise AdminServiceError(
-                    "Không tìm thấy hồ sơ khi xác minh kết quả cập nhật. "
-                    "Cần kiểm tra thủ công; email Auth được giữ nguyên."
-                ) from exc
-
-            current_profile = current_profiles[0]
-
-            current_name = str(
-                current_profile.get("full_name") or ""
-            ).strip()
-
-            current_email = str(
-                current_profile.get("email") or ""
-            ).strip().lower()
-
-            current_phone = str(
-                current_profile.get("phone_number") or ""
-            ).strip() or None
-
-            old_name = str(
-                target.get("full_name") or ""
-            ).strip()
-
-            old_phone = str(
-                target.get("phone_number") or ""
-            ).strip() or None
-
-            # Kiểm tra UPDATE đã thực sự được commit hay chưa.
-            profile_has_new_values = (
-                current_name == full_name
-                and current_email == email
-                and current_phone == (phone_number or None)
-            )
-
-            if profile_has_new_values:
-                # UPDATE đã thành công nhưng phản hồi có thể bị mất.
-                # Không rollback Auth.
-                return
-
-            # Chỉ rollback nếu xác nhận hồ sơ vẫn giữ nguyên dữ liệu cũ.
-            profile_has_old_values = (
-                current_name == old_name
-                and current_email == old_email
-                and current_phone == old_phone
-            )
-
-            if not profile_has_old_values:
-                raise AdminServiceError(
-                    "Hồ sơ hiện tại không khớp hoàn toàn với dữ liệu "
-                    "cũ hoặc dữ liệu mới. Không tự động rollback email Auth. "
-                    "Cần kiểm tra thủ công."
-                ) from exc
-
-            # Chỉ cần rollback Auth khi email thực sự đã thay đổi.
-            if email_changed:
-                try:
-                    httpx.put(
-                        f"{self.url}/auth/v1/admin/users/{target_user_id}",
-                        headers=headers,
-                        json={
-                            "email": old_email,
-                            "email_confirm": True,
-                        },
-                        timeout=self.timeout_seconds,
-                    )
-                except Exception:
-                    # Phản hồi rollback không chắc chắn.
-                    # Tiếp tục GET để xác minh trạng thái thực tế.
-                    pass
-
-                try:
-                    verify_response = httpx.get(
-                        f"{self.url}/auth/v1/admin/users/{target_user_id}",
-                        headers=headers,
-                        timeout=self.timeout_seconds,
-                    )
-                    verify_response.raise_for_status()
-
-                    auth_data = verify_response.json()
-
-                    if isinstance(auth_data, dict) and isinstance(
-                        auth_data.get("user"), dict
-                    ):
-                        auth_data = auth_data["user"]
-
-                    restored_email = str(
-                        auth_data.get("email") or ""
-                    ).strip().lower()
-
-                    if restored_email != old_email:
-                        raise AdminServiceError(
-                            "Không xác minh được email Auth đã khôi phục "
-                            "về địa chỉ cũ. Cần kiểm tra thủ công."
-                        )
-
-                except AdminServiceError:
-                    raise
-
-                except Exception as verify_exc:
-                    raise AdminServiceError(
-                        "Không thể xác minh email sau khi rollback. "
-                        "Cần kiểm tra trạng thái Auth và hồ sơ giáo viên "
-                        "thủ công."
-                    ) from verify_exc
-
-            # Luôn báo lỗi nếu hồ sơ vẫn giữ nguyên dữ liệu cũ.
             raise AdminServiceError(
-                "Cập nhật hồ sơ giáo viên thất bại. "
-                + (
-                    "Email trong Supabase Auth đã được xác minh "
-                    "khôi phục về địa chỉ cũ."
-                    if email_changed
-                    else "Dữ liệu hồ sơ chưa được cập nhật."
-                )
+                "Không thể kiểm tra tài khoản giáo viên."
             ) from exc
+
         if not target_response.data:
             raise AdminServiceError("Không tìm thấy tài khoản giáo viên.")
-
         target = target_response.data[0]
-
         if target.get("role") != "teacher":
-            raise AdminServiceError(
-                "Chỉ được chỉnh sửa tài khoản giáo viên."
-            )
+            raise AdminServiceError("Chỉ được chỉnh sửa tài khoản giáo viên.")
 
+        old_name = str(target.get("full_name") or "").strip()
         old_email = str(target.get("email") or "").strip().lower()
-
-        if not old_email and email:
+        old_phone = str(target.get("phone_number") or "").strip() or None
+        if not old_email:
             raise AdminServiceError(
                 "Email hiện tại của giáo viên không hợp lệ. "
                 "Không thể thực hiện thay đổi email."
@@ -1174,7 +1022,6 @@ class AdminService:
             raise AdminServiceError(
                 "Không thể kiểm tra email tài khoản."
             ) from exc
-
         if existing.data:
             raise AdminServiceError(
                 "Email này đã được sử dụng bởi tài khoản khác."
@@ -1185,263 +1032,168 @@ class AdminService:
             "Authorization": f"Bearer {self.service_role_key}",
             "Content-Type": "application/json",
         }
-
         email_changed = email != old_email
 
-        # Kiểm tra email mới có tồn tại trong Supabase Auth hay không.
-        if email_changed:
-            auth_emails = self.get_auth_user_emails()
-
-            if email in auth_emails:
+        def read_auth_email() -> str:
+            response = httpx.get(
+                f"{self.url}/auth/v1/admin/users/{target_user_id}",
+                headers=headers,
+                timeout=self.timeout_seconds,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            auth_user = payload.get("user", payload) if isinstance(payload, dict) else None
+            if not isinstance(auth_user, dict):
                 raise AdminServiceError(
-                    "Email này đã được sử dụng trong Supabase Auth."
+                    "Dữ liệu xác minh tài khoản Auth không hợp lệ."
                 )
+            return str(auth_user.get("email") or "").strip().lower()
 
-        # Cập nhật email trong Supabase Auth trước.
-        if email_changed:
+        def restore_auth_email() -> None:
+            # Attempt the rollback, then trust only a fresh GET verification.
             try:
-                response = httpx.put(
+                httpx.put(
                     f"{self.url}/auth/v1/admin/users/{target_user_id}",
                     headers=headers,
-                    json={
-                        "email": email,
-                        "email_confirm": True,
-                    },
+                    json={"email": old_email, "email_confirm": True},
                     timeout=self.timeout_seconds,
                 )
+            except Exception:
+                pass
+            try:
+                restored_email = read_auth_email()
+            except Exception as verify_exc:
+                raise AdminServiceError(
+                    "Không thể xác minh trạng thái khôi phục email Auth. "
+                    "Cần kiểm tra thủ công trước khi thao tác tiếp."
+                ) from verify_exc
+            if restored_email != old_email:
+                raise AdminServiceError(
+                    "Không xác minh được email Auth đã khôi phục về địa chỉ cũ. "
+                    "Cần kiểm tra thủ công."
+                )
 
-                if response.is_error:
+        # Update Auth first, then verify the durable Auth record even if the
+        # HTTP response was lost or returned an ambiguous server error.
+        if email_changed:
+            try:
+                auth_emails = self.get_auth_user_emails()
+                if email in auth_emails:
                     raise AdminServiceError(
-                        "Supabase Auth từ chối cập nhật email. "
-                        "Vui lòng kiểm tra email mới và quyền quản trị."
+                        "Email này đã được sử dụng trong Supabase Auth."
                     )
-
-            except httpx.RequestError as exc:
-                # Lỗi kết nối: chưa biết Auth đã cập nhật hay chưa.
                 try:
-                    verify_response = httpx.get(
+                    response = httpx.put(
                         f"{self.url}/auth/v1/admin/users/{target_user_id}",
                         headers=headers,
+                        json={"email": email, "email_confirm": True},
                         timeout=self.timeout_seconds,
                     )
-                    verify_response.raise_for_status()
+                    # A non-2xx response is not enough to conclude the state;
+                    # the GET below determines whether Auth actually changed.
+                    response.raise_for_status()
+                except httpx.HTTPError:
+                    pass
 
-                    auth_data = verify_response.json()
-
-                    if isinstance(auth_data, dict) and isinstance(
-                        auth_data.get("user"), dict
-                    ):
-                        auth_data = auth_data["user"]
-
-                    if not isinstance(auth_data, dict):
-                        raise AdminServiceError(
-                            "Không thể xác minh trạng thái email "
-                            "trong Supabase Auth."
-                        )
-
-                    auth_email = str(
-                        auth_data.get("email") or ""
-                    ).strip().lower()
-
-                    if not auth_email:
-                        raise AdminServiceError(
-                            "Không xác định được email trong Supabase Auth."
-                        )
-
-                    if auth_email == old_email:
-                        raise AdminServiceError(
-                            "Supabase Auth vẫn giữ email cũ. "
-                            "Yêu cầu cập nhật email chưa được xác nhận."
-                        )
-
-                    if auth_email != email:
-                        raise AdminServiceError(
-                            "Email trong Supabase Auth không khớp "
-                            "với email yêu cầu. Cần kiểm tra lại."
-                        )
-
-                    # Email mới đã được xác nhận trong Auth.
-                    # Tiếp tục cập nhật user_profiles bên dưới.
-
-                except AdminServiceError:
-                    raise
-
-                except Exception as verify_exc:
+                auth_email = read_auth_email()
+                if auth_email == old_email:
                     raise AdminServiceError(
-                        "Không thể xác minh trạng thái cập nhật email "
-                        "trong Supabase Auth. Vui lòng kiểm tra lại "
-                        "trước khi thực hiện thao tác tiếp theo."
-                    ) from verify_exc
-
+                        "Supabase Auth vẫn giữ email cũ. Yêu cầu cập nhật email chưa được xác nhận."
+                    )
+                if auth_email != email:
+                    raise AdminServiceError(
+                        "Email trong Supabase Auth không khớp email yêu cầu. Cần kiểm tra thủ công."
+                    )
             except AdminServiceError:
                 raise
-
             except Exception as exc:
                 raise AdminServiceError(
-                    "Không thể cập nhật email trong Supabase Auth."
+                    "Không thể xác minh trạng thái cập nhật email trong Supabase Auth. "
+                    "Cần kiểm tra trước khi thực hiện thao tác tiếp theo."
                 ) from exc
 
-        # Cập nhật hồ sơ ứng dụng.
+        # Update application profile after Auth is confirmed.
+        update_error: Exception | None = None
         try:
             profile_response = (
                 self.db.table("user_profiles")
-                .update(
-                    {
-                        "full_name": full_name,
-                        "email": email,
-                        "phone_number": phone_number or None,
-                    }
-                )
+                .update({
+                    "full_name": full_name,
+                    "email": email,
+                    "phone_number": phone_number or None,
+                })
                 .eq("id", target_user_id)
                 .select("id")
                 .execute()
             )
-
             if not profile_response.data:
-                raise AdminServiceError(
-                    "Không tìm thấy hồ sơ giáo viên sau khi thực hiện cập nhật."
+                update_error = AdminServiceError(
+                    "Không tìm thấy hồ sơ giáo viên sau khi cập nhật."
                 )
-
-
         except Exception as exc:
-            # Đọc lại hồ sơ trước khi quyết định rollback Auth.
-            try:
-                verify_profile_response = (
-                    self.db.table("user_profiles")
-                    .select("id, full_name, email, phone_number")
-                    .eq("id", target_user_id)
-                    .limit(1)
-                    .execute()
-                )
-                current_profiles = verify_profile_response.data or []
+            update_error = exc
 
-            except Exception as verify_profile_exc:
-                raise AdminServiceError(
-                    "Không thể xác minh kết quả cập nhật hồ sơ. "
-                    "Không tự động rollback email Auth để tránh "
-                    "làm hai hệ thống không đồng bộ. "
-                    "Cần kiểm tra thủ công."
-                ) from verify_profile_exc
+        if update_error is None:
+            return
 
-            if not current_profiles:
-                raise AdminServiceError(
-                    "Không tìm thấy hồ sơ khi xác minh kết quả cập nhật. "
-                    "Email Auth được giữ nguyên; cần kiểm tra thủ công."
-                ) from exc
-
-            current_profile = current_profiles[0]
-
-            current_name = str(
-                current_profile.get("full_name") or ""
-            ).strip()
-
-            current_email = str(
-                current_profile.get("email") or ""
-            ).strip().lower()
-
-            current_phone = str(
-                current_profile.get("phone_number") or ""
-            ).strip() or None
-
-            old_name = str(
-                target.get("full_name") or ""
-            ).strip()
-
-            old_phone = str(
-                target.get("phone_number") or ""
-            ).strip() or None
-
-            # Nếu hồ sơ đã có đầy đủ dữ liệu mới thì UPDATE
-            # thực tế đã thành công, dù phản hồi trước đó bị mất.
-            profile_has_new_values = (
-                current_name == full_name
-                and current_email == email
-                and current_phone == (phone_number or None)
+        # Resolve uncertain profile writes before deciding whether Auth should
+        # be rolled back. Never roll back when profile state is ambiguous.
+        try:
+            verify_profile_response = (
+                self.db.table("user_profiles")
+                .select("id, full_name, email, phone_number")
+                .eq("id", target_user_id)
+                .limit(1)
+                .execute()
             )
-
-            if profile_has_new_values:
-                return
-
-            # Chỉ rollback khi xác nhận hồ sơ vẫn giữ nguyên dữ liệu cũ.
-            profile_has_old_values = (
-                current_name == old_name
-                and current_email == old_email
-                and current_phone == old_phone
-            )
-
-            if not profile_has_old_values:
-                raise AdminServiceError(
-                    "Hồ sơ hiện tại không khớp hoàn toàn với dữ liệu cũ "
-                    "hoặc dữ liệu mới. Không tự động rollback email Auth. "
-                    "Cần kiểm tra thủ công."
-                ) from exc
-
-            if email_changed:
-                # Khôi phục email Auth về địa chỉ cũ.
-                try:
-                    httpx.put(
-                        f"{self.url}/auth/v1/admin/users/{target_user_id}",
-                        headers=headers,
-                        json={
-                            "email": old_email,
-                            "email_confirm": True,
-                        },
-                        timeout=self.timeout_seconds,
-                    )
-                except Exception:
-                    # Phản hồi rollback không xác định.
-                    # Sẽ xác minh trạng thái thực tế bằng GET.
-                    pass
-
-                # Luôn xác minh email thực tế trong Auth.
-                try:
-                    verify_response = httpx.get(
-                        f"{self.url}/auth/v1/admin/users/{target_user_id}",
-                        headers=headers,
-                        timeout=self.timeout_seconds,
-                    )
-                    verify_response.raise_for_status()
-
-                    auth_data = verify_response.json()
-
-                    if isinstance(auth_data, dict) and isinstance(
-                        auth_data.get("user"), dict
-                    ):
-                        auth_data = auth_data["user"]
-
-                    if not isinstance(auth_data, dict):
-                        raise AdminServiceError(
-                            "Dữ liệu xác minh Supabase Auth không hợp lệ."
-                        )
-
-                    restored_email = str(
-                        auth_data.get("email") or ""
-                    ).strip().lower()
-
-                    if restored_email != old_email:
-                        raise AdminServiceError(
-                            "Không xác minh được email Auth đã khôi phục "
-                            "về địa chỉ cũ. Cần kiểm tra thủ công."
-                        )
-
-                except AdminServiceError:
-                    raise
-
-                except Exception as verify_exc:
-                    raise AdminServiceError(
-                        "Không thể xác minh trạng thái khôi phục email "
-                        "trong Supabase Auth. Cần kiểm tra thủ công."
-                    ) from verify_exc
-
+            current_profiles = verify_profile_response.data or []
+        except Exception as verify_exc:
             raise AdminServiceError(
-                "Cập nhật hồ sơ giáo viên thất bại. "
-                + (
-                    "Email trong Supabase Auth đã được xác minh "
-                    "khôi phục về địa chỉ cũ."
-                    if email_changed
-                    else "Dữ liệu hồ sơ chưa được cập nhật."
-                )
-            ) from exc
+                "Không thể xác minh kết quả cập nhật hồ sơ. "
+                "Không tự động rollback email Auth để tránh làm hai hệ thống không đồng bộ."
+            ) from verify_exc
+
+        if not current_profiles:
+            raise AdminServiceError(
+                "Không tìm thấy hồ sơ khi xác minh kết quả cập nhật. "
+                "Email Auth được giữ nguyên; cần kiểm tra thủ công."
+            ) from update_error
+
+        current = current_profiles[0]
+        current_name = str(current.get("full_name") or "").strip()
+        current_email = str(current.get("email") or "").strip().lower()
+        current_phone = str(current.get("phone_number") or "").strip() or None
+
+        profile_has_new_values = (
+            current_name == full_name
+            and current_email == email
+            and current_phone == (phone_number or None)
+        )
+        if profile_has_new_values:
+            return
+
+        profile_has_old_values = (
+            current_name == old_name
+            and current_email == old_email
+            and current_phone == old_phone
+        )
+        if not profile_has_old_values:
+            raise AdminServiceError(
+                "Hồ sơ hiện tại không khớp hoàn toàn với dữ liệu cũ hoặc dữ liệu mới. "
+                "Không tự động rollback email Auth; cần kiểm tra thủ công."
+            ) from update_error
+
+        if email_changed:
+            restore_auth_email()
+
+        raise AdminServiceError(
+            "Cập nhật hồ sơ giáo viên thất bại. "
+            + (
+                "Email trong Supabase Auth đã được xác minh khôi phục về địa chỉ cũ."
+                if email_changed
+                else "Dữ liệu hồ sơ chưa được cập nhật."
+            )
+        ) from update_error
 
     def send_recovery_email(
         self,
@@ -2000,8 +1752,6 @@ class AdminService:
                         "Authorization": f"Bearer {self.service_role_key}",
                         "Content-Type": "application/json",
                     }
-                    http_status: int | None = None
-                    is_http_error = False
                     try:
                         response = httpx.post(
                             f"{self.url}/auth/v1/invite",
@@ -2098,7 +1848,7 @@ class AdminService:
                                 error=f"Auth API trả HTTP {http_status}; email đã tồn tại nhưng không khớp mã lời mời.",
                             )
                             return "manual_review", None, f"Auth API trả HTTP {http_status}; email đang tồn tại nhưng không khớp mã lời mời. Cần kiểm tra thủ công."
-                        elif 400 <= http_status < 500:
+                        elif 400 <= http_status < 500 and http_status not in {408, 425, 429}:
                             self._invitation_state_rpc(
                                 "rpc_mark_teacher_invitation_failed",
                                 actor_id,
@@ -2209,36 +1959,28 @@ class AdminService:
         message = results[0].get("message") if results else "Không nhận được kết quả xử lý."
         raise AdminServiceError(str(message))
 
-
     @staticmethod
     def calculate_teacher_import_hash(
         teachers: list[dict[str, Any]],
     ) -> str:
         """Calculate a stable SHA-256 hash from normalized teacher records."""
-
         if not isinstance(teachers, list) or not teachers:
             raise AdminServiceError(
                 "Danh sách giáo viên không có dữ liệu để tính mã SHA-256."
             )
 
         canonical_rows = []
-
         for index, item in enumerate(teachers, start=1):
             if not isinstance(item, dict) or item.get("is_valid") is not True:
                 continue
-
             full_name = str(item.get("full_name") or "").strip()
             email = str(item.get("email") or "").strip().lower()
-
             phone = "".join(
-                char
-                for char in str(item.get("phone_number") or "")
+                char for char in str(item.get("phone_number") or "")
                 if char.isdigit()
             )
-
             if len(phone) == 9:
                 phone = "0" + phone
-
             try:
                 row_number = int(item.get("row_number") or index + 1)
                 subject_id = str(UUID(str(item.get("main_subject_id"))))
@@ -2247,16 +1989,13 @@ class AdminService:
                     f"Dữ liệu dòng {index + 1} không có số dòng "
                     "hoặc ID môn học hợp lệ."
                 ) from exc
-
-            canonical_rows.append(
-                {
-                    "row_number": row_number,
-                    "full_name": full_name,
-                    "email": email,
-                    "phone_number": phone,
-                    "main_subject_id": subject_id,
-                }
-            )
+            canonical_rows.append({
+                "row_number": row_number,
+                "full_name": full_name,
+                "email": email,
+                "phone_number": phone,
+                "main_subject_id": subject_id,
+            })
 
         if not canonical_rows:
             raise AdminServiceError(
@@ -2269,11 +2008,7 @@ class AdminService:
             sort_keys=True,
             separators=(",", ":"),
         )
-
-        return hashlib.sha256(
-            serialized.encode("utf-8")
-        ).hexdigest()
-
+        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
     def create_teacher_accounts_bulk(
         self,
@@ -2283,7 +2018,7 @@ class AdminService:
         file_hash: str | None = None,
         batch_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Create/resume a batch; the database is the source of truth across sessions."""
+        """Create/resume a durable teacher invitation batch."""
         actor_id = self.verify_admin(access_token)
         if not isinstance(teachers, list) or not teachers:
             raise AdminServiceError("Danh sách giáo viên không có dữ liệu.")
@@ -2293,31 +2028,47 @@ class AdminService:
         normalized_teachers: list[dict[str, Any]] = []
         seen_emails: set[str] = set()
         seen_rows: set[int] = set()
+
         for index, raw in enumerate(teachers, start=1):
             if not isinstance(raw, dict) or raw.get("is_valid") is not True:
                 continue
             teacher = dict(raw)
             teacher["full_name"] = str(raw.get("full_name") or "").strip()
             teacher["email"] = str(raw.get("email") or "").strip().lower()
-            phone = "".join(c for c in str(raw.get("phone_number") or "") if c.isdigit())
+            phone = "".join(
+                char for char in str(raw.get("phone_number") or "")
+                if char.isdigit()
+            )
             if len(phone) == 9:
                 phone = "0" + phone
             teacher["phone_number"] = phone
             try:
                 teacher["row_number"] = int(raw.get("row_number") or index + 1)
-                teacher["main_subject_id"] = str(UUID(str(raw.get("main_subject_id"))))
-            except (ValueError, TypeError, AttributeError):
-                raise AdminServiceError(f"Dữ liệu dòng {index + 1} không có số dòng hoặc ID môn học hợp lệ.")
-            if not teacher["full_name"] or not teacher["email"] or "@" not in teacher["email"]:
-                raise AdminServiceError(f"Thiếu họ tên hoặc email hợp lệ ở dòng {teacher['row_number']}.")
-            if phone and (
-                len(phone) != 10 or not phone.startswith("0")
+                teacher["main_subject_id"] = str(
+                    UUID(str(raw.get("main_subject_id")))
+                )
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise AdminServiceError(
+                    f"Dữ liệu dòng {index + 1} không có số dòng hoặc ID môn học hợp lệ."
+                ) from exc
+
+            if (
+                not teacher["full_name"]
+                or not teacher["email"]
+                or teacher["email"].count("@") != 1
+                or any(char.isspace() for char in teacher["email"])
             ):
+                raise AdminServiceError(
+                    f"Thiếu họ tên hoặc email hợp lệ ở dòng {teacher['row_number']}."
+                )
+            if phone and (len(phone) != 10 or not phone.startswith("0")):
                 raise AdminServiceError(
                     f"Số điện thoại ở dòng {teacher['row_number']} không hợp lệ."
                 )
             if teacher["main_subject_id"] not in active_subject_ids:
-                raise AdminServiceError(f"Môn dạy chính ở dòng {teacher['row_number']} không còn hoạt động.")
+                raise AdminServiceError(
+                    f"Môn dạy chính ở dòng {teacher['row_number']} không còn hoạt động."
+                )
             if teacher["email"] in seen_emails or teacher["row_number"] in seen_rows:
                 raise AdminServiceError("Tệp có email hoặc số dòng bị trùng.")
             seen_emails.add(teacher["email"])
@@ -2328,52 +2079,39 @@ class AdminService:
             raise AdminServiceError("Không có giáo viên hợp lệ để xử lý.")
         if len(normalized_teachers) > 500:
             raise AdminServiceError("Mỗi đợt nhập chỉ hỗ trợ tối đa 500 giáo viên.")
-        calculated_file_hash = self.calculate_teacher_import_hash(
-            normalized_teachers
-        )
-        # Giữ tương thích với các đợt tạo tài khoản riêng lẻ
-        # được lưu bằng cấu trúc SHA-256 cũ (không có row_number).
-        legacy_single_hash = None
 
+        calculated_hash = self.calculate_teacher_import_hash(normalized_teachers)
+        legacy_single_hash = None
         if (
             len(normalized_teachers) == 1
             and normalized_teachers[0]["row_number"] == 2
         ):
             teacher = normalized_teachers[0]
-
             legacy_payload = {
                 "email": teacher["email"],
                 "full_name": teacher["full_name"],
                 "phone_number": teacher["phone_number"],
                 "main_subject_id": teacher["main_subject_id"],
             }
-
             legacy_serialized = json.dumps(
                 legacy_payload,
                 ensure_ascii=False,
                 sort_keys=True,
                 separators=(",", ":"),
             )
-
             legacy_single_hash = hashlib.sha256(
                 legacy_serialized.encode("utf-8")
             ).hexdigest()
 
-        accepted_hashes = {calculated_file_hash}
-
+        accepted_hashes = {calculated_hash}
         if legacy_single_hash:
             accepted_hashes.add(legacy_single_hash)
-
         if file_hash is None:
-            file_hash = calculated_file_hash
-
-        elif (
-            not isinstance(file_hash, str)
-            or file_hash.lower() not in accepted_hashes
-        ):
+            file_hash = calculated_hash
+        elif not isinstance(file_hash, str) or file_hash.lower() not in accepted_hashes:
             raise AdminServiceError(
-                "Mã SHA-256 không khớp với dữ liệu giáo viên "
-                "đang xử lý. Không tiếp tục nhập danh sách."
+                "Mã SHA-256 không khớp với dữ liệu giáo viên đang xử lý. "
+                "Không tiếp tục nhập danh sách."
             )
         else:
             file_hash = file_hash.lower()
@@ -2381,9 +2119,13 @@ class AdminService:
         if batch_id:
             persisted = self.get_teacher_invitation_batch(access_token, batch_id)
             if str(persisted["batch"].get("file_hash") or "") != file_hash:
-                raise AdminServiceError("Mã SHA-256 không khớp đợt nhập đã chọn; không tiếp tục xử lý.")
+                raise AdminServiceError(
+                    "Mã SHA-256 không khớp đợt nhập đã chọn; không tiếp tục xử lý."
+                )
         else:
-            created = self.create_teacher_invitation_batch(access_token, file_hash, normalized_teachers)
+            created = self.create_teacher_invitation_batch(
+                access_token, file_hash, normalized_teachers
+            )
             batch_id = str(created["batch_id"])
             persisted = self.get_teacher_invitation_batch(access_token, batch_id)
 
@@ -2409,13 +2151,9 @@ class AdminService:
 
             if str(request.get("status")) == "completed":
                 user_id = request.get("auth_user_id")
-
                 if user_id:
                     status = "success"
-                    message = (
-                        "Yêu cầu đã hoàn tất trước đó. "
-                        "Không gửi lại email mời."
-                    )
+                    message = "Yêu cầu đã hoàn tất trước đó. Không gửi lại email mời."
                 else:
                     status = "skipped"
                     message = (
@@ -2423,12 +2161,10 @@ class AdminService:
                         "Cần kiểm tra thủ công."
                     )
             else:
-                status, user_id, message = (
-                    self._process_teacher_invitation_request(
-                        actor_id=actor_id,
-                        request=request,
-                        teacher=teacher,
-                    )
+                status, user_id, message = self._process_teacher_invitation_request(
+                    actor_id=actor_id,
+                    request=request,
+                    teacher=teacher,
                 )
 
             results.append({
@@ -2441,6 +2177,473 @@ class AdminService:
             })
 
         return results
+
+    # --------------------------------------------------
+    # TEACHER SUBJECT ASSIGNMENTS (ADMIN ONLY)
+    # --------------------------------------------------
+
+    def get_teacher_assignment_data(
+        self,
+        access_token: str,
+        academic_year_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Load active teachers/classes/subjects and assignments for one year."""
+        self.verify_admin(access_token)
+        try:
+            years_response = (
+                self.db.table("academic_years")
+                .select("id, year_code, display_name, is_active")
+                .eq("is_active", True)
+                .order("year_code", desc=True)
+                .execute()
+            )
+            years = years_response.data or []
+            if not years:
+                raise AdminServiceError("Chưa có năm học đang hoạt động.")
+            if academic_year_id:
+                year = next(
+                    (item for item in years if str(item.get("id")) == str(academic_year_id)),
+                    None,
+                )
+                if year is None:
+                    raise AdminServiceError("Năm học được chọn không còn hoạt động.")
+            else:
+                if len(years) != 1:
+                    raise AdminServiceError(
+                        "Cơ sở dữ liệu phải có đúng một năm học đang hoạt động; "
+                        "hãy kiểm tra cấu hình năm học trước khi phân công."
+                    )
+                year = years[0]
+
+            year_id = str(year["id"])
+            classes_response = (
+                self.db.table("classes")
+                .select("id, class_name, grade_level, academic_year_id, is_active")
+                .eq("academic_year_id", year_id)
+                .eq("is_active", True)
+                .order("class_name")
+                .execute()
+            )
+            teachers_response = (
+                self.db.table("user_profiles")
+                .select("id, full_name, email, is_active")
+                .eq("role", "teacher")
+                .order("full_name")
+                .execute()
+            )
+            subjects_response = (
+                self.db.table("subjects")
+                .select("id, subject_code, subject_name, is_active")
+                .eq("is_active", True)
+                .order("subject_name")
+                .execute()
+            )
+            classes = classes_response.data or []
+            teachers = teachers_response.data or []
+            active_teachers = [
+                item for item in teachers if item.get("is_active") is True
+            ]
+            subjects = subjects_response.data or []
+            class_ids = [str(item["id"]) for item in classes]
+            assignments = []
+            if class_ids:
+                assignment_response = (
+                    self.db.table("teacher_assignments")
+                    .select("id, teacher_id, class_id, subject_id, assignment_role, is_active, created_at, updated_at")
+                    .in_("class_id", class_ids)
+                    .order("created_at", desc=True)
+                    .execute()
+                )
+                assignments = assignment_response.data or []
+
+            return {
+                "academic_year": year,
+                "classes": classes,
+                "teachers": teachers,
+                "active_teachers": active_teachers,
+                "subjects": subjects,
+                "assignments": assignments,
+            }
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể tải dữ liệu giáo viên, lớp học, môn học và phân công."
+            ) from exc
+
+    @staticmethod
+    def _assignment_rpc_object(data: Any, operation: str) -> dict[str, Any]:
+        if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+            data = data[0]
+        if not isinstance(data, dict):
+            raise AdminServiceError(f"RPC {operation} không trả về dữ liệu hợp lệ.")
+        if data.get("success") is False:
+            raise AdminServiceError(
+                str(data.get("message") or data.get("error") or f"RPC {operation} thất bại.")
+            )
+        return data
+
+    def manage_teacher_subject_assignment(
+        self,
+        access_token: str,
+        *,
+        action: str,
+        teacher_id: str,
+        class_id: str,
+        subject_id: str,
+    ) -> dict[str, Any]:
+        """Create/reactivate or deactivate one subject-teacher assignment."""
+        actor_id = self.verify_admin(access_token)
+        if action not in {"assign", "deactivate"}:
+            raise AdminServiceError("Thao tác phân công không hợp lệ.")
+        # Only allow manual changes against records in the single active year.
+        current_data = self.get_teacher_assignment_data(access_token)
+        allowed_classes = {str(item["id"]) for item in current_data["classes"]}
+        allowed_subjects = {str(item["id"]) for item in current_data["subjects"]}
+        if str(class_id) not in allowed_classes or str(subject_id) not in allowed_subjects:
+            raise AdminServiceError(
+                "Lớp hoặc môn học không thuộc danh sách đang hoạt động của năm học hiện tại."
+            )
+        if action == "assign":
+            allowed_teachers = {
+                str(item["id"]) for item in current_data["active_teachers"]
+            }
+            if str(teacher_id) not in allowed_teachers:
+                raise AdminServiceError("Giáo viên được chọn không còn hoạt động.")
+        try:
+            response = self.db.rpc(
+                "rpc_manage_teacher_assignment",
+                {
+                    "p_actor_id": actor_id,
+                    "p_action": action,
+                    "p_teacher_id": teacher_id,
+                    "p_class_id": class_id,
+                    "p_subject_id": subject_id,
+                },
+            ).execute()
+            return self._assignment_rpc_object(
+                response.data,
+                "rpc_manage_teacher_assignment",
+            )
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể cập nhật phân công giáo viên. "
+                "Hãy kiểm tra thông báo lỗi RPC trong Supabase trước khi thử lại."
+            ) from exc
+
+    def read_teacher_assignment_excel(self, uploaded_file) -> list[dict[str, Any]]:
+        """Read assignment rows using email, class name and subject code columns."""
+        workbook = None
+        required = {
+            "email giáo viên": "teacher_email",
+            "lớp": "class_name",
+            "mã môn": "subject_code",
+        }
+        aliases = {
+            "email": "teacher_email",
+            "email giáo viên": "teacher_email",
+            "lớp": "class_name",
+            "tên lớp": "class_name",
+            "mã môn": "subject_code",
+            "mã môn học": "subject_code",
+            "subject_code": "subject_code",
+        }
+        try:
+            uploaded_file.seek(0)
+            workbook = openpyxl.load_workbook(
+                uploaded_file, read_only=True, data_only=True
+            )
+            worksheet = workbook.active
+            header_values = next(
+                worksheet.iter_rows(min_row=1, max_row=1, values_only=True), None
+            )
+            if not header_values:
+                raise AdminServiceError("Tệp Excel phân công không có dòng tiêu đề.")
+            header_map: dict[str, int] = {}
+            duplicate_columns: set[str] = set()
+
+            for index, value in enumerate(header_values):
+                key = " ".join(str(value or "").strip().casefold().split())
+                canonical_name = aliases.get(key)
+
+                if canonical_name is None:
+                    continue
+
+                if canonical_name in header_map:
+                    duplicate_columns.add(canonical_name)
+                else:
+                    header_map[canonical_name] = index
+
+            if duplicate_columns:
+                column_labels = {
+                    "teacher_email": "Email giáo viên",
+                    "class_name": "Lớp",
+                    "subject_code": "Mã môn",
+                }
+                duplicated_labels = [
+                    column_labels[name]
+                    for name in sorted(duplicate_columns)
+                ]
+
+                raise AdminServiceError(
+                    "Tệp Excel có nhiều cột cùng đại diện cho: "
+                    + ", ".join(duplicated_labels)
+                    + ". Mỗi trường chỉ được có một cột."
+                )
+            missing = [key for key in required.values() if key not in header_map]
+            if missing:
+                raise AdminServiceError(
+                    "Tệp Excel phải có đủ các cột: Email giáo viên, Lớp, Mã môn."
+                )
+            rows = []
+            for row_number, values in enumerate(
+                worksheet.iter_rows(min_row=2, values_only=True), start=2
+            ):
+                if not values or not any(
+                    value is not None and str(value).strip() for value in values
+                ):
+                    continue
+                def cell(key: str) -> Any:
+                    index = header_map[key]
+                    return values[index] if index < len(values) else None
+                rows.append({
+                    "row_number": row_number,
+                    "teacher_email": str(cell("teacher_email") or "").strip().lower(),
+                    "class_name": str(cell("class_name") or "").strip().upper(),
+                    "subject_code": str(cell("subject_code") or "").strip().upper(),
+                })
+            if not rows:
+                raise AdminServiceError("Tệp Excel không có dòng phân công nào.")
+            if len(rows) > 1000:
+                raise AdminServiceError("Mỗi tệp chỉ được có tối đa 1.000 dòng phân công.")
+            return rows
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError("Không thể đọc tệp Excel phân công giáo viên.") from exc
+        finally:
+            if workbook is not None:
+                workbook.close()
+
+    def validate_teacher_assignment_rows(
+        self,
+        access_token: str,
+        *,
+        academic_year_id: str,
+        rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Validate assignment rows against active DB references without writing."""
+        if not isinstance(rows, list) or not rows:
+            raise AdminServiceError("Danh sách phân công không có dữ liệu.")
+        if len(rows) > 1000:
+            raise AdminServiceError("Mỗi lần chỉ hỗ trợ tối đa 1.000 phân công.")
+
+        # Kiểm tra cấu trúc từng dòng trước khi truy cập các trường dữ liệu.
+        for index, source in enumerate(rows, start=1):
+            if not isinstance(source, dict):
+                raise AdminServiceError(
+                    f"Dữ liệu phân công thứ {index} không có cấu trúc hợp lệ."
+                )
+
+        data = self.get_teacher_assignment_data(access_token, academic_year_id)
+
+        teachers_by_email = {
+            str(item.get("email") or "").strip().lower(): item
+            for item in data["active_teachers"]
+        }
+        classes_by_name = {
+            str(item.get("class_name") or "").strip().upper(): item
+            for item in data["classes"]
+        }
+        subjects_by_code = {
+            str(item.get("subject_code") or "").strip().upper(): item
+            for item in data["subjects"]
+        }
+        active_by_pair = {}
+        for item in data["assignments"]:
+            if item.get("is_active") is True:
+                active_by_pair[(str(item.get("class_id")), str(item.get("subject_id")))] = item
+
+        normalized = []
+        duplicate_keys = {}
+        for index, source in enumerate(rows):
+            row_number = source.get("row_number", index + 2)
+            try:
+                row_number = int(row_number)
+            except (TypeError, ValueError):
+                row_number = index + 2
+            email = str(source.get("teacher_email") or "").strip().lower()
+            class_name = str(source.get("class_name") or "").strip().upper()
+            subject_code = str(source.get("subject_code") or "").strip().upper()
+            errors = []
+            teacher = teachers_by_email.get(email)
+            class_row = classes_by_name.get(class_name)
+            subject = subjects_by_code.get(subject_code)
+            if not email:
+                errors.append("Thiếu email giáo viên.")
+            elif teacher is None:
+                errors.append("Không tìm thấy giáo viên đang hoạt động với email này.")
+            if not class_name:
+                errors.append("Thiếu tên lớp.")
+            elif class_row is None:
+                errors.append("Lớp không tồn tại hoặc không hoạt động trong năm học đã chọn.")
+            if not subject_code:
+                errors.append("Thiếu mã môn học.")
+            elif subject is None:
+                errors.append("Mã môn không tồn tại hoặc môn học không hoạt động.")
+
+            teacher_id = str(teacher["id"]) if teacher else None
+            class_id = str(class_row["id"]) if class_row else None
+            subject_id = str(subject["id"]) if subject else None
+            status = "Không hợp lệ."
+            if teacher_id and class_id and subject_id:
+                pair = (class_id, subject_id)
+                duplicate_keys.setdefault(pair, []).append(index)
+                existing = active_by_pair.get(pair)
+                if existing and existing.get("assignment_role") != "subject_teacher":
+                    errors.append(
+                        "Lớp–môn đang được sử dụng bởi vai trò phân công khác; không thể thay đổi bằng chức năng này."
+                    )
+                elif existing and str(existing.get("teacher_id")) != teacher_id:
+                    errors.append("Lớp–môn đã có giáo viên khác đang được phân công.")
+                elif existing:
+                    status = "Đã được phân công đúng giáo viên (không thay đổi)."
+                else:
+                    status = "Sẽ tạo hoặc kích hoạt phân công."
+
+            normalized.append({
+                "row_number": row_number,
+                "teacher_email": email,
+                "teacher_name": str(teacher.get("full_name") or "") if teacher else "",
+                "class_name": class_name,
+                "subject_code": subject_code,
+                "subject_name": str(subject.get("subject_name") or "") if subject else "",
+                "teacher_id": teacher_id,
+                "class_id": class_id,
+                "subject_id": subject_id,
+                "errors": errors,
+                "status": status,
+            })
+
+        for pair, indexes in duplicate_keys.items():
+            if len(indexes) > 1:
+                for index in indexes:
+                    normalized[index]["errors"].append(
+                        "Tệp Excel có nhiều dòng cùng phân công một lớp–môn; hãy giữ lại một dòng."
+                    )
+
+        valid_count = sum(1 for item in normalized if not item["errors"])
+        return {
+            "academic_year": data["academic_year"],
+            "total_rows": len(normalized),
+            "valid_rows": valid_count,
+            "error_rows": len(normalized) - valid_count,
+            "can_commit": valid_count == len(normalized),
+            "rows": normalized,
+            "payload": [
+                {
+                    "teacher_id": item["teacher_id"],
+                    "class_id": item["class_id"],
+                    "subject_id": item["subject_id"],
+                }
+                for item in normalized
+                if not item["errors"]
+            ],
+        }
+
+    def commit_teacher_assignment_rows(
+        self,
+        access_token: str,
+        *,
+        academic_year_id: str,
+        assignments: list[dict[str, str]],
+    ) -> dict[str, Any]:
+        """Commit all validated assignments in one database transaction RPC."""
+        actor_id = self.verify_admin(access_token)
+        if not isinstance(assignments, list) or not assignments:
+            raise AdminServiceError("Không có phân công hợp lệ để ghi dữ liệu.")
+        if len(assignments) > 1000:
+            raise AdminServiceError("Mỗi lần chỉ hỗ trợ tối đa 1.000 phân công.")
+        if not academic_year_id:
+            raise AdminServiceError("Thiếu năm học cần phân công.")
+        current_data = self.get_teacher_assignment_data(
+            access_token,
+            academic_year_id,
+        )
+        allowed_classes = {str(item["id"]) for item in current_data["classes"]}
+        allowed_teachers = {str(item["id"]) for item in current_data["active_teachers"]}
+        allowed_subjects = {str(item["id"]) for item in current_data["subjects"]}
+        required_fields = {"teacher_id", "class_id", "subject_id"}
+        normalized_assignments: list[dict[str, str]] = []
+
+        for index, item in enumerate(assignments, start=1):
+            if not isinstance(item, dict):
+                raise AdminServiceError(
+                    f"Phần tử phân công thứ {index} không có cấu trúc hợp lệ."
+                )
+
+            if set(item.keys()) != required_fields:
+                raise AdminServiceError(
+                    f"Phần tử phân công thứ {index} phải có đúng ba trường: "
+                    "teacher_id, class_id và subject_id."
+                )
+
+            teacher_id = item.get("teacher_id")
+            class_id = item.get("class_id")
+            subject_id = item.get("subject_id")
+
+            if not all(
+                isinstance(value, str) and value.strip()
+                for value in (teacher_id, class_id, subject_id)
+            ):
+                raise AdminServiceError(
+                    f"Phần tử phân công thứ {index} có ID bị thiếu "
+                    "hoặc không đúng kiểu dữ liệu."
+                )
+
+            teacher_id = teacher_id.strip()
+            class_id = class_id.strip()
+            subject_id = subject_id.strip()
+
+            if (
+                class_id not in allowed_classes
+                or teacher_id not in allowed_teachers
+                or subject_id not in allowed_subjects
+            ):
+                raise AdminServiceError(
+                    "Dữ liệu phân công đã thay đổi sau bước xem trước. "
+                    "Hãy tải lại tệp và kiểm tra lại trước khi xác nhận."
+                )
+
+            normalized_assignments.append(
+                {
+                    "teacher_id": teacher_id,
+                    "class_id": class_id,
+                    "subject_id": subject_id,
+                }
+            )
+        try:
+            response = self.db.rpc(
+                "rpc_manage_teacher_assignments_bulk",
+                {
+                    "p_actor_id": actor_id,
+                    "p_academic_year_id": academic_year_id,
+                    "p_assignments": normalized_assignments,
+                },
+            ).execute()
+            return self._assignment_rpc_object(
+                response.data,
+                "rpc_manage_teacher_assignments_bulk",
+            )
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError(
+                "Đợt phân công hàng loạt không được xác nhận. RPC thực hiện trong "
+                "một giao dịch; hãy kiểm tra dữ liệu/phản hồi Supabase trước khi chạy lại."
+            ) from exc
 
     def read_teacher_excel(
         self,
