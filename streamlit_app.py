@@ -1864,12 +1864,12 @@ if is_admin:
                     except AdminServiceError as exc:
                         st.error(str(exc))
 
-                    except Exception:
+                    except Exception as exc:
                         st.error(
                             "Đã xảy ra lỗi trong quá trình đối soát. "
-                            "Hãy kiểm tra lại trạng thái đợt nhập "
-                            "trên Supabase trước khi tiếp tục."
+                            "Chi tiết kỹ thuật được hiển thị bên dưới."
                         )
+                        st.exception(exc)
                 # Hiển thị kết quả xử lý hoặc kết quả đã lưu.
                 if results_to_display is not None:
                     st.divider()
