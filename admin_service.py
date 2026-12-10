@@ -2236,7 +2236,9 @@ class AdminService:
             if isinstance(item, dict)
         }
         results: list[dict[str, Any]] = []
-        max_requests_per_run = 25
+        max_requests_per_run = (
+            len(normalized_teachers) if reconcile_only else 25
+        )
         processed_requests = 0
         rate_limit_reached = False
 
@@ -2286,7 +2288,8 @@ class AdminService:
                 status = "deferred"
                 user_id = request.get("auth_user_id")
                 message = (
-                    "Đã đạt giới hạn 25 yêu cầu trong lượt xử lý này. "
+                    f"Đã đạt giới hạn {max_requests_per_run} yêu cầu "
+                    "trong lượt xử lý này. "
                     "Giữ nguyên trạng thái đã lưu để tiếp tục ở lượt sau."
                 )
 
