@@ -1858,14 +1858,29 @@ class AdminService:
                             )
                             return "failed", None, f"Supabase Auth từ chối lời mời (HTTP {http_status}); không tự động gửi lại."
                         else:
-                            self._invitation_state_rpc(
-                                "rpc_mark_teacher_invitation_uncertain",
-                                actor_id,
-                                request_id,
-                                lease_token=lease_token,
-                                error=f"Supabase Auth trả HTTP {http_status}; cần đối soát trước khi thử lại.",
+                            rate_limit_message = (
+                                f"Supabase Auth trả HTTP {http_status}; "
+                                "trạng thái chưa chắc chắn, không tự gửi lại."
                             )
-                            return "uncertain", None, f"Supabase Auth trả HTTP {http_status}; trạng thái chưa chắc chắn, không tự gửi lại."
+
+                            try:
+                                self._invitation_state_rpc(
+                                    "rpc_mark_teacher_invitation_uncertain",
+                                    actor_id,
+                                    request_id,
+                                    lease_token=lease_token,
+                                    error=f"Supabase Auth trả HTTP {http_status}; cần đối soát trước khi thử lại.",
+                                )
+                            except AdminServiceError as exc:
+                                if http_status == 429:
+                                    return (
+                                        "uncertain",
+                                        None,
+                                        f"{rate_limit_message} "
+                                        f"Không cập nhật được trạng thái Supabase: {exc}",
+                                    )
+                                raise
+                            return "uncertain", None, rate_limit_message
 
             if not auth_user_id:
                 return "processing", None, "Đã claim yêu cầu nhưng chưa xác định được Auth user ID."
@@ -2135,37 +2150,74 @@ class AdminService:
             if isinstance(item, dict)
         }
         results: list[dict[str, Any]] = []
+        max_requests_per_run = 25
+        processed_requests = 0
+        rate_limit_reached = False
+
         for teacher in normalized_teachers:
             key = (teacher["row_number"], teacher["email"])
             request = request_map.get(key)
-            if request is None:
-                results.append({
-                    "row_number": teacher["row_number"],
-                    "full_name": teacher["full_name"],
-                    "email": teacher["email"],
-                    "status": "manual_review",
-                    "user_id": None,
-                    "message": "Không tìm thấy yêu cầu tương ứng trong đợt nhập đã lưu.",
-                })
-                continue
 
-            if str(request.get("status")) == "completed":
+            if request is None:
+                status = "manual_review"
+                user_id = None
+                message = (
+                    "Không tìm thấy yêu cầu tương ứng trong đợt nhập đã lưu."
+                )
+
+            elif str(request.get("status")) == "completed":
                 user_id = request.get("auth_user_id")
+
                 if user_id:
                     status = "success"
-                    message = "Yêu cầu đã hoàn tất trước đó. Không gửi lại email mời."
+                    message = (
+                        "Yêu cầu đã hoàn tất trước đó. "
+                        "Không gửi lại email mời."
+                    )
                 else:
                     status = "skipped"
                     message = (
                         "Yêu cầu đã completed nhưng thiếu auth_user_id. "
                         "Cần kiểm tra thủ công."
                     )
-            else:
-                status, user_id, message = self._process_teacher_invitation_request(
-                    actor_id=actor_id,
-                    request=request,
-                    teacher=teacher,
+
+            elif str(request.get("status")) == "failed":
+                status = "failed"
+                user_id = request.get("auth_user_id")
+                message = str(
+                    request.get("last_error")
+                    or "Yêu cầu đã thất bại trước đó; không tự động gửi lại."
                 )
+            elif rate_limit_reached:
+                status = "deferred"
+                user_id = request.get("auth_user_id")
+                message = (
+                    "Chưa xử lý trong lượt này vì Supabase Auth đã trả HTTP 429. "
+                    "Giữ nguyên trạng thái đã lưu; tiếp tục sau khi giới hạn gửi email được khôi phục."
+                )
+
+            elif processed_requests >= max_requests_per_run:
+                status = "deferred"
+                user_id = request.get("auth_user_id")
+                message = (
+                    "Đã đạt giới hạn 25 yêu cầu trong lượt xử lý này. "
+                    "Giữ nguyên trạng thái đã lưu để tiếp tục ở lượt sau."
+                )
+
+            else:
+                processed_requests += 1
+
+                status, user_id, message = (
+                    self._process_teacher_invitation_request(
+                        actor_id=actor_id,
+                        request=request,
+                        teacher=teacher,
+                    )
+                )
+
+                # Stop immediately after Auth rate-limits an invitation.
+                if status == "uncertain" and "HTTP 429" in message:
+                    rate_limit_reached = True
 
             results.append({
                 "row_number": teacher["row_number"],
