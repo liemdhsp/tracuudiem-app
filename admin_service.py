@@ -1610,6 +1610,7 @@ class AdminService:
         actor_id: str,
         request: dict[str, Any],
         teacher: dict[str, Any],
+        reconcile_only: bool = False,
     ) -> tuple[str, str | None, str]:
         """Reconcile Auth, create/verify profile, and complete one durable request."""
         request_id = str(request.get("id") or "")
@@ -1647,6 +1648,14 @@ class AdminService:
                 except AdminServiceError as exc:
                     return "manual_review", None, str(exc)
             elif auth_state == "absent":
+                if reconcile_only:
+                    return (
+                        persisted_status,
+                        None,
+                        "Chưa tìm thấy tài khoản Auth. "
+                        "Chế độ đối soát giữ nguyên trạng thái đã lưu "
+                        "và không gửi email mời.",
+                    )
                 try:
                     self._invitation_state_rpc(
                         "rpc_resolve_teacher_invitation_absent",
@@ -1662,6 +1671,28 @@ class AdminService:
                     "Không gửi lại và không tạo hồ sơ tự động; cần kiểm tra thủ công."
                 )
 
+        # Reconcile-only mode: check Auth before acquiring a lease.
+        # If Auth is absent, keep the persisted request unchanged and never send an invite.
+        reconciled_auth_state = None
+        reconciled_auth_user_id = None
+
+        if reconcile_only and not auth_user_id:
+            try:
+                (
+                    reconciled_auth_state,
+                    reconciled_auth_user_id,
+                    _,
+                ) = self._find_auth_user_for_invitation(email, invitation_id)
+            except AdminServiceError as exc:
+                return "uncertain", None, str(exc)
+
+            if reconciled_auth_state == "absent":
+                return (
+                    persisted_status,
+                    None,
+                    "Chưa tìm thấy tài khoản Auth. Chế độ đối soát không gửi email; "
+                    "trạng thái yêu cầu được giữ nguyên.",
+                )
         try:
             claim = self._claim_teacher_invitation(actor_id, request_id)
         except AdminServiceError as exc:
@@ -1672,7 +1703,14 @@ class AdminService:
             if status == "uncertain":
                 # A lease expired before Auth identity was recorded. Reconcile now.
                 try:
-                    auth_state, found_id, _ = self._find_auth_user_for_invitation(email, invitation_id)
+                    if reconcile_only and reconciled_auth_state is not None:
+                        auth_state = reconciled_auth_state
+                        found_id = reconciled_auth_user_id
+                    else:
+                        auth_state, found_id, _ = self._find_auth_user_for_invitation(
+                            email,
+                            invitation_id,
+                        )
                     if auth_state == "found" and found_id:
                         self._verify_auth_invitation_user(found_id, email, invitation_id)
                         self._invitation_state_rpc(
@@ -1683,9 +1721,18 @@ class AdminService:
                         )
                         request = dict(request, status="auth_created", auth_user_id=found_id)
                         return self._process_teacher_invitation_request(
-                            actor_id=actor_id, request=request, teacher=teacher
+                            actor_id=actor_id, request=request, teacher=teacher, reconcile_only=reconcile_only,
                         )
                     if auth_state == "absent":
+                        if reconcile_only:
+                            return (
+                                "uncertain",
+                                None,
+                                "Chưa tìm thấy tài khoản Auth. "
+                                "Chế độ đối soát giữ nguyên trạng thái uncertain "
+                                "và không gửi email mời.",
+                            )
+
                         self._invitation_state_rpc(
                             "rpc_resolve_teacher_invitation_absent",
                             actor_id,
@@ -1693,7 +1740,7 @@ class AdminService:
                         )
                         request = dict(request, status="pending", auth_user_id=None)
                         return self._process_teacher_invitation_request(
-                            actor_id=actor_id, request=request, teacher=teacher
+                            actor_id=actor_id, request=request, teacher=teacher, reconcile_only=reconcile_only,
                         )
                     return "manual_review", None, "Email Auth không khớp mã lời mời; cần kiểm tra thủ công."
                 except AdminServiceError as exc:
@@ -1729,7 +1776,14 @@ class AdminService:
             if auth_user_id:
                 self._verify_auth_invitation_user(auth_user_id, email, invitation_id)
             else:
-                auth_state, found_id, _ = self._find_auth_user_for_invitation(email, invitation_id)
+                if reconcile_only:
+                    auth_state = reconciled_auth_state
+                    found_id = reconciled_auth_user_id
+                else:
+                    auth_state, found_id, _ = self._find_auth_user_for_invitation(
+                        email,
+                        invitation_id,
+                    )
                 if auth_state == "conflict":
                     self._invitation_state_rpc(
                         "rpc_mark_teacher_invitation_manual_review",
@@ -1745,6 +1799,32 @@ class AdminService:
                         return "processing", found_id, new_auth_id or "Không thể claim lại yêu cầu sau khi xác nhận Auth."
                     lease_token, auth_user_id = new_token, new_auth_id
                 else:
+                    if reconcile_only:
+                        try:
+                            self._invitation_state_rpc(
+                                "rpc_mark_teacher_invitation_uncertain",
+                                actor_id,
+                                request_id,
+                                lease_token=lease_token,
+                                error=(
+                                    "Chế độ đối soát không xác nhận được "
+                                    "tài khoản Auth; không gửi email mời."
+                                ),
+                            )
+                        except AdminServiceError as exc:
+                            return (
+                                "processing",
+                                auth_user_id,
+                                "Không gửi email mời. "
+                                f"Không thể giải phóng lease: {exc}",
+                            )
+
+                        return (
+                            "uncertain",
+                            None,
+                            "Không xác nhận được tài khoản Auth. "
+                            "Đã giải phóng lease; không gửi email mời.",
+                        )
                     # Renew immediately before the external side effect.
                     self._renew_teacher_invitation_lease(actor_id, request_id, lease_token)
                     headers = {
@@ -2032,6 +2112,7 @@ class AdminService:
         *,
         file_hash: str | None = None,
         batch_id: str | None = None,
+        reconcile_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Create/resume a durable teacher invitation batch."""
         actor_id = self.verify_admin(access_token)
@@ -2131,6 +2212,11 @@ class AdminService:
         else:
             file_hash = file_hash.lower()
 
+        if reconcile_only and not batch_id:
+            raise AdminServiceError(
+                "Chế độ đối soát chỉ được sử dụng với đợt nhập đã tồn tại. "
+                "Không tạo đợt nhập mới và không gửi email mời."
+            )
         if batch_id:
             persisted = self.get_teacher_invitation_batch(access_token, batch_id)
             if str(persisted["batch"].get("file_hash") or "") != file_hash:
@@ -2212,6 +2298,7 @@ class AdminService:
                         actor_id=actor_id,
                         request=request,
                         teacher=teacher,
+                        reconcile_only=reconcile_only,
                     )
                 )
 

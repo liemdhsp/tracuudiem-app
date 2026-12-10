@@ -1786,7 +1786,90 @@ if is_admin:
                                     "Hãy kiểm tra lại đợt nhập trước khi "
                                     "thực hiện thao tác tiếp theo."
                                 )
+                # Đối soát Auth riêng biệt, không gửi email mời.
+                st.divider()
+                st.warning(
+                    "Chế độ này chỉ kiểm tra tài khoản Supabase Auth "
+                    "của đợt nhập đã tồn tại. Hệ thống không gửi email "
+                    "mời và không tạo đợt nhập mới."
+                )
 
+                # Xác nhận riêng cho từng batch.
+                reconcile_confirm_key = (
+                    f"teacher_import_reconcile_confirmed_{selected_batch_id}"
+                )
+
+                st.checkbox(
+                    "Tôi xác nhận chỉ thực hiện đối soát Auth, "
+                    "không gửi email mời.",
+                    key=reconcile_confirm_key,
+                )
+
+                if st.button(
+                    "🔎 ĐỐI SOÁT AUTH – KHÔNG GỬI EMAIL MỜI",
+                    key="reconcile_teacher_bulk_import",
+                    use_container_width=True,
+                    disabled=(
+                        selected_batch_id in ("__new__", "__select__")
+                        or selected_batch_status == "completed"
+                        or not selected_batch_loaded
+                        or not st.session_state.get(
+                            reconcile_confirm_key, False
+                        )
+                    ),
+                ):
+                    st.session_state[
+                        "teacher_import_reconcile_execute_requested"
+                    ] = True
+                    st.rerun()
+
+                if st.session_state.get(
+                    "teacher_import_reconcile_execute_requested"
+                ):
+                    st.session_state[
+                        "teacher_import_reconcile_execute_requested"
+                    ] = False
+
+                    try:
+                        if selected_batch_id in ("__new__", "__select__"):
+                            raise AdminServiceError(
+                                "Chế độ đối soát chỉ áp dụng cho "
+                                "đợt nhập đã tồn tại."
+                            )
+
+                        with st.spinner(
+                            "Đang đối soát tài khoản Supabase Auth. "
+                            "Không gửi email mời..."
+                        ):
+                            execution_results = (
+                                admin_service.create_teacher_accounts_bulk(
+                                    access_token,
+                                    validation_results,
+                                    file_hash=import_hash,
+                                    batch_id=selected_batch_id,
+                                    reconcile_only=True,
+                                )
+                            )
+
+                        st.session_state[
+                            "teacher_import_execution_results"
+                        ] = execution_results
+
+                        st.success(
+                            "Đã hoàn tất lượt đối soát Auth. "
+                            "Không gửi email mời."
+                        )
+                        st.rerun()
+
+                    except AdminServiceError as exc:
+                        st.error(str(exc))
+
+                    except Exception:
+                        st.error(
+                            "Đã xảy ra lỗi trong quá trình đối soát. "
+                            "Hãy kiểm tra lại trạng thái đợt nhập "
+                            "trên Supabase trước khi tiếp tục."
+                        )
                 # Hiển thị kết quả xử lý hoặc kết quả đã lưu.
                 if results_to_display is not None:
                     st.divider()
