@@ -1402,6 +1402,12 @@ if is_admin:
                         )
                     )
 
+                    # DEBUG: Hiển thị mã SHA-256 để đối chiếu batch cũ.
+                    st.caption(
+                        "Mã SHA-256 hiện tại của danh sách giáo viên:"
+                    )
+                    st.code(import_hash)
+
                     # Tìm các đợt nhập đã lưu trên Supabase.
                     matching_batches = (
                         admin_service.list_teacher_invitation_batches(
