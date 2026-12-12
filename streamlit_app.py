@@ -1935,7 +1935,8 @@ if is_admin:
                         "Số điện thoại": user.phone_number,
                         "Vai trò": (
                             "Quản trị viên kiêm giáo viên"
-                            if user.role == "admin" and user.is_teacher
+                            if user.role == "admin"
+                            and getattr(user, "is_teacher", False)
                             else "Quản trị viên"
                             if user.role == "admin"
                             else "Giáo viên"
