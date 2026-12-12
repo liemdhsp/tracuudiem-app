@@ -30,6 +30,7 @@ class ManagedUser:
     phone_number: str
     role: str
     is_active: bool
+    is_teacher: bool = False
 
 
 class AdminService:
@@ -731,7 +732,9 @@ class AdminService:
         try:
             response = (
                 self.db.table("user_profiles")
-                .select("id, full_name, email, phone_number, role, is_active")
+                .select(
+                    "id, full_name, email, phone_number, role, is_active, is_teacher"
+                )
                 .order("full_name")
                 .execute()
             )
@@ -756,6 +759,7 @@ class AdminService:
                     phone_number=str(row.get("phone_number") or ""),
                     role=str(row.get("role") or ""),
                     is_active=row.get("is_active") is True,
+                    is_teacher=row.get("is_teacher") is True,
                 )
             )
 
@@ -2368,8 +2372,7 @@ class AdminService:
             )
             teachers_response = (
                 self.db.table("user_profiles")
-                .select("id, full_name, email, is_active")
-                .eq("role", "teacher")
+                .select("id, full_name, email, is_active, role, is_teacher")
                 .order("full_name")
                 .execute()
             )
@@ -2381,9 +2384,19 @@ class AdminService:
                 .execute()
             )
             classes = classes_response.data or []
-            teachers = teachers_response.data or []
+            teachers = [
+                item
+                for item in (teachers_response.data or [])
+                if (
+                    item.get("role") == "teacher"
+                    or item.get("is_teacher") is True
+                )
+            ]
+
             active_teachers = [
-                item for item in teachers if item.get("is_active") is True
+                item
+                for item in teachers
+                if item.get("is_active") is True
             ]
             subjects = subjects_response.data or []
             class_ids = [str(item["id"]) for item in classes]

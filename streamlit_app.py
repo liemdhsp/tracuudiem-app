@@ -1927,14 +1927,21 @@ if is_admin:
 
         if users:
             st.write(f"**Tổng số tài khoản:** {len(users)}")
-
             st.dataframe(
                 [
                     {
                         "Họ và tên": user.full_name,
                         "Email": user.email,
                         "Số điện thoại": user.phone_number,
-                        "Vai trò": user.role,
+                        "Vai trò": (
+                            "Quản trị viên kiêm giáo viên"
+                            if user.role == "admin" and user.is_teacher
+                            else "Quản trị viên"
+                            if user.role == "admin"
+                            else "Giáo viên"
+                            if user.role == "teacher"
+                            else user.role
+                        ),
                         "Trạng thái": (
                             "Đang hoạt động"
                             if user.is_active
