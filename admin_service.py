@@ -2324,6 +2324,113 @@ class AdminService:
 
         return results
 
+
+    # --------------------------------------------------
+    # HOMEROOM TEACHER ASSIGNMENTS
+    # --------------------------------------------------
+
+    def get_homeroom_assignment_data(
+        self,
+        access_token: str,
+        academic_year_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Load data for managing homeroom teacher assignments."""
+
+        # Reuse the existing data-loading logic.
+        data = self.get_teacher_assignment_data(
+            access_token,
+            academic_year_id=academic_year_id,
+        )
+
+        classes = data.get("classes", [])
+        teachers = data.get("teachers", [])
+        active_teachers = data.get("active_teachers", [])
+
+        # Build a lookup for displaying the current homeroom teacher.
+        teacher_lookup = {
+            str(teacher.get("id")): teacher
+            for teacher in teachers
+        }
+
+        for class_item in classes:
+            teacher_id = class_item.get("homeroom_teacher_id")
+            current_teacher = teacher_lookup.get(str(teacher_id))
+
+            class_item["homeroom_teacher"] = (
+                current_teacher.get("full_name")
+                if current_teacher
+                else None
+            )
+            class_item["homeroom_teacher_email"] = (
+                current_teacher.get("email")
+                if current_teacher
+                else None
+            )
+
+        return {
+            "academic_year": data.get("academic_year"),
+            "classes": classes,
+            "teachers": teachers,
+            "active_teachers": active_teachers,
+        }
+
+    def manage_homeroom_teacher_assignment(
+        self,
+        access_token: str,
+        *,
+        action: str,
+        teacher_id: str | None,
+        class_id: str,
+    ) -> dict[str, Any]:
+        """Assign, change, or remove a class homeroom teacher."""
+
+        actor_id = self.verify_admin(access_token)
+
+        allowed_actions = {"assign", "change", "remove"}
+        if action not in allowed_actions:
+            raise AdminServiceError(
+                "Thao tác quản lý GVCN không hợp lệ."
+            )
+
+        if not class_id:
+            raise AdminServiceError(
+                "Vui lòng chọn lớp học."
+            )
+
+        if action in {"assign", "change"} and not teacher_id:
+            raise AdminServiceError(
+                "Vui lòng chọn giáo viên chủ nhiệm."
+            )
+
+        if action == "remove":
+            teacher_id = None
+
+        try:
+            response = (
+                self.client.rpc(
+                    "rpc_manage_homeroom_teacher",
+                    {
+                        "p_actor_id": actor_id,
+                        "p_action": action,
+                        "p_teacher_id": teacher_id,
+                        "p_class_id": class_id,
+                    },
+                )
+                .execute()
+            )
+
+            return self._assignment_rpc_object(
+                response.data,
+                action,
+            )
+
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError(
+                f"Không thể cập nhật phân công GVCN: {exc}"
+            ) from exc
+
     # --------------------------------------------------
     # TEACHER SUBJECT ASSIGNMENTS (ADMIN ONLY)
     # --------------------------------------------------
@@ -2364,7 +2471,10 @@ class AdminService:
             year_id = str(year["id"])
             classes_response = (
                 self.db.table("classes")
-                .select("id, class_name, grade_level, academic_year_id, is_active")
+                .select(
+                    "id, class_name, grade_level, academic_year_id, "
+                    "is_active, homeroom_teacher_id"
+                )
                 .eq("academic_year_id", year_id)
                 .eq("is_active", True)
                 .order("class_name")

@@ -800,6 +800,316 @@ if is_admin:
     st.divider()
     st.subheader("🔐 QUẢN TRỊ TÀI KHOẢN")
 
+
+    # --------------------------------------------------
+    # QUẢN LÝ PHÂN CÔNG GIÁO VIÊN CHỦ NHIỆM
+    # --------------------------------------------------
+
+    with st.expander("🏫 QUẢN LÝ PHÂN CÔNG GIÁO VIÊN CHỦ NHIỆM", expanded=True):
+        st.caption(
+            "Quản lý giáo viên chủ nhiệm theo lớp trong năm học đang hoạt động. "
+            "Chức năng hỗ trợ phân công, thay đổi và gỡ giáo viên chủ nhiệm."
+        )
+
+        try:
+            homeroom_data = admin_service.get_homeroom_assignment_data(
+                access_token
+            )
+
+            homeroom_year = homeroom_data.get("academic_year")
+            homeroom_classes = homeroom_data.get("classes", [])
+            homeroom_teachers = homeroom_data.get("active_teachers", [])
+
+            if not homeroom_year:
+                st.warning("Chưa có năm học đang hoạt động.")
+            else:
+                homeroom_teacher_by_id = {
+                    str(item["id"]): item
+                    for item in homeroom_data.get("teachers", [])
+                }
+
+                homeroom_class_by_id = {
+                    str(item["id"]): item
+                    for item in homeroom_classes
+                }
+
+                active_homeroom_teacher_ids = [
+                    str(item["id"])
+                    for item in homeroom_teachers
+                ]
+
+                homeroom_class_ids = [
+                    str(item["id"])
+                    for item in homeroom_classes
+                ]
+
+                assigned_homeroom_classes = [
+                    item
+                    for item in homeroom_classes
+                    if item.get("homeroom_teacher_id")
+                ]
+
+                unassigned_homeroom_classes = [
+                    item
+                    for item in homeroom_classes
+                    if not item.get("homeroom_teacher_id")
+                ]
+
+                st.info(
+                    f"Năm học: **{homeroom_year.get('display_name') or homeroom_year.get('year_code')}**"
+                    f" | {len(homeroom_classes)} lớp đang hoạt động"
+                    f" | {len(homeroom_teachers)} giáo viên đang hoạt động"
+                )
+
+                metric1, metric2, metric3 = st.columns(3)
+                metric1.metric(
+                    "Tổng số lớp",
+                    len(homeroom_classes),
+                )
+                metric2.metric(
+                    "Đã phân công GVCN",
+                    len(assigned_homeroom_classes),
+                )
+                metric3.metric(
+                    "Chưa có GVCN",
+                    len(unassigned_homeroom_classes),
+                )
+
+                tab_homeroom_assign, tab_homeroom_remove, tab_homeroom_current = st.tabs([
+                    "➕ Phân công / Thay đổi GVCN",
+                    "⏹️ Gỡ phân công GVCN",
+                    "📋 Danh sách GVCN",
+                ])
+
+                # --------------------------------------------------
+                # TAB 1: PHÂN CÔNG / THAY ĐỔI GVCN
+                # --------------------------------------------------
+
+                with tab_homeroom_assign:
+                    st.markdown("#### Phân công hoặc thay đổi giáo viên chủ nhiệm")
+
+                    with st.form("homeroom_teacher_assignment_form"):
+                        selected_homeroom_class = st.selectbox(
+                            "Lớp",
+                            options=homeroom_class_ids,
+                            format_func=lambda value: (
+                                f"{homeroom_class_by_id[value].get('class_name')} "
+                                f"(Khối {homeroom_class_by_id[value].get('grade_level')})"
+                            ),
+                            disabled=not homeroom_class_ids,
+                        )
+
+                        selected_homeroom_teacher = st.selectbox(
+                            "Giáo viên chủ nhiệm",
+                            options=active_homeroom_teacher_ids,
+                            format_func=lambda value: (
+                                f"{homeroom_teacher_by_id[value].get('full_name') or 'Chưa có họ tên'} "
+                                f"— {homeroom_teacher_by_id[value].get('email') or 'Không có email'}"
+                            ),
+                            disabled=not active_homeroom_teacher_ids,
+                        )
+
+                        confirm_homeroom_assignment = st.checkbox(
+                            "Tôi xác nhận thông tin phân công hoặc thay đổi GVCN đã chọn."
+                        )
+
+                        submit_homeroom_assignment = st.form_submit_button(
+                            "💾 Lưu phân công GVCN",
+                            type="primary",
+                            use_container_width=True,
+                            disabled=not (
+                                homeroom_class_ids
+                                and active_homeroom_teacher_ids
+                            ),
+                        )
+
+                    if submit_homeroom_assignment:
+                        if not confirm_homeroom_assignment:
+                            st.warning(
+                                "Vui lòng xác nhận trước khi lưu phân công."
+                            )
+                        else:
+                            try:
+                                selected_class_item = homeroom_class_by_id[
+                                    selected_homeroom_class
+                                ]
+
+                                current_teacher_id = selected_class_item.get(
+                                    "homeroom_teacher_id"
+                                )
+
+                                if current_teacher_id:
+                                    if str(current_teacher_id) == str(
+                                        selected_homeroom_teacher
+                                    ):
+                                        st.warning(
+                                            "Giáo viên được chọn hiện đang là GVCN của lớp này."
+                                        )
+                                    else:
+                                        action = "change"
+                                        success_message = (
+                                            "Đã thay đổi giáo viên chủ nhiệm thành công."
+                                        )
+                                else:
+                                    action = "assign"
+                                    success_message = (
+                                        "Đã phân công giáo viên chủ nhiệm thành công."
+                                    )
+
+                                if (
+                                    not current_teacher_id
+                                    or str(current_teacher_id)
+                                    != str(selected_homeroom_teacher)
+                                ):
+                                    with st.spinner(
+                                        "Đang cập nhật phân công GVCN..."
+                                    ):
+                                        result = (
+                                            admin_service.manage_homeroom_teacher_assignment(
+                                                access_token,
+                                                action=action,
+                                                teacher_id=selected_homeroom_teacher,
+                                                class_id=selected_homeroom_class,
+                                            )
+                                        )
+
+                                    st.success(
+                                        result.get("message") or success_message
+                                    )
+                                    st.rerun()
+
+                            except AdminServiceError as exc:
+                                st.error(str(exc))
+
+                # --------------------------------------------------
+                # TAB 2: GỠ PHÂN CÔNG GVCN
+                # --------------------------------------------------
+
+                with tab_homeroom_remove:
+                    st.markdown("#### Gỡ giáo viên chủ nhiệm khỏi lớp")
+
+                    assigned_class_ids = [
+                        str(item["id"])
+                        for item in assigned_homeroom_classes
+                    ]
+
+                    if assigned_class_ids:
+                        selected_remove_class = st.selectbox(
+                            "Chọn lớp cần gỡ GVCN",
+                            options=assigned_class_ids,
+                            format_func=lambda value: (
+                                f"{homeroom_class_by_id[value].get('class_name')} "
+                                f"— "
+                                f"{homeroom_class_by_id[value].get('homeroom_teacher') or 'Không rõ giáo viên'}"
+                            ),
+                            key="remove_homeroom_class_choice",
+                        )
+
+                        selected_remove_class_item = homeroom_class_by_id[
+                            selected_remove_class
+                        ]
+
+                        st.warning(
+                            f"GVCN hiện tại: "
+                            f"**{selected_remove_class_item.get('homeroom_teacher') or 'Không rõ'}**"
+                            f" | Lớp: "
+                            f"**{selected_remove_class_item.get('class_name')}**"
+                        )
+
+                        confirm_remove_homeroom = st.checkbox(
+                            "Tôi xác nhận gỡ phân công GVCN khỏi lớp đã chọn.",
+                            key="confirm_remove_homeroom_teacher",
+                        )
+
+                        if st.button(
+                            "⏹️ Gỡ phân công GVCN",
+                            type="primary",
+                            disabled=not confirm_remove_homeroom,
+                            use_container_width=True,
+                            key="remove_homeroom_teacher_button",
+                        ):
+                            try:
+                                with st.spinner(
+                                    "Đang gỡ phân công GVCN..."
+                                ):
+                                    result = (
+                                        admin_service.manage_homeroom_teacher_assignment(
+                                            access_token,
+                                            action="remove",
+                                            teacher_id=None,
+                                            class_id=selected_remove_class,
+                                        )
+                                    )
+
+                                st.success(
+                                    result.get("message")
+                                    or "Đã gỡ phân công GVCN thành công."
+                                )
+
+                                st.session_state[
+                                    "confirm_remove_homeroom_teacher"
+                                ] = False
+
+                                st.rerun()
+
+                            except AdminServiceError as exc:
+                                st.error(str(exc))
+                    else:
+                        st.info(
+                            "Chưa có lớp nào được phân công giáo viên chủ nhiệm."
+                        )
+
+                # --------------------------------------------------
+                # TAB 3: DANH SÁCH GVCN
+                # --------------------------------------------------
+
+                with tab_homeroom_current:
+                    st.markdown("#### Danh sách giáo viên chủ nhiệm theo lớp")
+
+                    homeroom_display_rows = []
+
+                    for item in homeroom_classes:
+                        teacher_id = item.get("homeroom_teacher_id")
+                        teacher = homeroom_teacher_by_id.get(
+                            str(teacher_id),
+                            {},
+                        )
+
+                        homeroom_display_rows.append({
+                            "Lớp": item.get("class_name", ""),
+                            "Khối": item.get("grade_level", ""),
+                            "Giáo viên chủ nhiệm": (
+                                teacher.get("full_name")
+                                or "Chưa phân công"
+                            ),
+                            "Email": teacher.get("email") or "",
+                            "Trạng thái": (
+                                "Đã phân công"
+                                if teacher_id
+                                else "Chưa phân công"
+                            ),
+                        })
+
+                    if homeroom_display_rows:
+                        st.dataframe(
+                            homeroom_display_rows,
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+
+                        st.caption(
+                            f"Tổng {len(homeroom_display_rows)} lớp; "
+                            f"{len(assigned_homeroom_classes)} lớp đã phân công; "
+                            f"{len(unassigned_homeroom_classes)} lớp chưa phân công."
+                        )
+                    else:
+                        st.info(
+                            "Năm học này chưa có lớp đang hoạt động."
+                        )
+
+        except AdminServiceError as exc:
+            st.error(str(exc))
+
     # --------------------------------------------------
     # QUẢN LÝ PHÂN CÔNG GIÁO VIÊN BỘ MÔN
     # --------------------------------------------------
