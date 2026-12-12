@@ -2406,18 +2406,15 @@ class AdminService:
             teacher_id = None
 
         try:
-            response = (
-                self.client.rpc(
-                    "rpc_manage_homeroom_teacher",
-                    {
-                        "p_actor_id": actor_id,
-                        "p_action": action,
-                        "p_teacher_id": teacher_id,
-                        "p_class_id": class_id,
-                    },
-                )
-                .execute()
-            )
+            response = self.db.rpc(
+                "rpc_manage_homeroom_teacher",
+                {
+                    "p_actor_id": actor_id,
+                    "p_action": action,
+                    "p_teacher_id": teacher_id,
+                    "p_class_id": class_id,
+                },
+            ).execute()
 
             return self._assignment_rpc_object(
                 response.data,
