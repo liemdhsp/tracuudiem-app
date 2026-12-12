@@ -2399,6 +2399,33 @@ if is_admin:
                     except AdminServiceError as exc:
                         st.error(str(exc))
 
+            def send_password_recovery():
+                selected_user = st.session_state.get(
+                    "recovery_target_user"
+                )
+
+                if selected_user is None:
+                    st.session_state["password_recovery_error"] = (
+                        "Vui lòng chọn tài khoản cần khôi phục mật khẩu."
+                    )
+                    return
+
+                try:
+                    with st.spinner("Đang gửi email khôi phục mật khẩu..."):
+                        admin_service.send_recovery_email(
+                            access_token,
+                            selected_user.user_id,
+                        )
+
+                    st.session_state["password_recovery_message"] = (
+                        f"Đã gửi yêu cầu khôi phục mật khẩu đến "
+                        f"{selected_user.email}."
+                    )
+                    st.session_state["confirm_password_recovery"] = False
+
+                except AdminServiceError as exc:
+                    st.session_state["password_recovery_error"] = str(exc)
+            
             active_users = [            
                 user for user in users
                 if user.is_active
@@ -2425,29 +2452,22 @@ if is_admin:
                     key="confirm_password_recovery",
                 )
 
-                if st.button(
+                st.button(
                     "📧 Gửi email khôi phục mật khẩu",
                     disabled=not confirm_recovery,
                     use_container_width=True,
-                ):
-                    try:
-                        with st.spinner("Đang gửi email khôi phục mật khẩu..."):
-                            admin_service.send_recovery_email(
-                                access_token,
-                                selected_user.user_id,
-                            )
+                    on_click=send_password_recovery,
+                )
 
-                        st.success(
-                            f"Đã gửi yêu cầu khôi phục mật khẩu đến "
-                            f"{selected_user.email}."
-                        )
+                if st.session_state.get("password_recovery_message"):
+                    st.success(
+                        st.session_state.pop("password_recovery_message")
+                    )
 
-                        st.session_state[
-                            "confirm_password_recovery"
-                        ] = False
-
-                    except AdminServiceError as exc:
-                        st.error(str(exc))
+                if st.session_state.get("password_recovery_error"):
+                    st.error(
+                        st.session_state.pop("password_recovery_error")
+                    )
             else:
                 st.warning(
                     "Không có tài khoản đang hoạt động."
