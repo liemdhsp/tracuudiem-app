@@ -1021,39 +1021,44 @@ if is_admin:
                             key="confirm_remove_homeroom_teacher",
                         )
 
-                        if st.button(
+                        def remove_homeroom_teacher():
+                            try:
+                                with st.spinner("Đang gỡ phân công GVCN..."):
+                                    result = admin_service.manage_homeroom_teacher_assignment(
+                                        access_token,
+                                        action="remove",
+                                        teacher_id=None,
+                                        class_id=st.session_state[
+                                            "remove_homeroom_class_choice"
+                                        ],
+                                    )
+
+                                st.session_state["homeroom_remove_message"] = (
+                                    result.get("message")
+                                    or "Đã gỡ phân công GVCN thành công."
+                                )
+
+                                st.session_state["confirm_remove_homeroom_teacher"] = False
+
+                            except AdminServiceError as exc:
+                                st.session_state["homeroom_remove_error"] = str(exc)
+                        st.button(
                             "⏹️ Gỡ phân công GVCN",
                             type="primary",
                             disabled=not confirm_remove_homeroom,
                             use_container_width=True,
                             key="remove_homeroom_teacher_button",
-                        ):
-                            try:
-                                with st.spinner(
-                                    "Đang gỡ phân công GVCN..."
-                                ):
-                                    result = (
-                                        admin_service.manage_homeroom_teacher_assignment(
-                                            access_token,
-                                            action="remove",
-                                            teacher_id=None,
-                                            class_id=selected_remove_class,
-                                        )
-                                    )
+                            on_click=remove_homeroom_teacher,
+                        )
+                        if st.session_state.get("homeroom_remove_message"):
+                            st.success(
+                                st.session_state.pop("homeroom_remove_message")
+                            )
 
-                                st.success(
-                                    result.get("message")
-                                    or "Đã gỡ phân công GVCN thành công."
-                                )
-
-                                st.session_state[
-                                    "confirm_remove_homeroom_teacher"
-                                ] = False
-
-                                st.rerun()
-
-                            except AdminServiceError as exc:
-                                st.error(str(exc))
+                        if st.session_state.get("homeroom_remove_error"):
+                            st.error(
+                                st.session_state.pop("homeroom_remove_error")
+                            )
                     else:
                         st.info(
                             "Chưa có lớp nào được phân công giáo viên chủ nhiệm."
