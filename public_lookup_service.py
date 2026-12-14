@@ -2,18 +2,21 @@
 """Public student grade lookup service for THPT Tan Chau.
 
 This service is independent of Supabase Auth and AdminService.
-All database access is performed server-side through a restricted RPC.
+All database access is performed server-side through restricted RPCs.
 The service-role key must never be exposed to the browser.
 """
 
 from __future__ import annotations
+
 from datetime import date, datetime
 from typing import Any, Mapping
+from uuid import UUID
 
 import httpx
 
 
-RPC_NAME = "rpc_public_lookup_student_results"
+RPC_YEARS_NAME = "rpc_public_lookup_student_academic_years"
+RPC_RESULTS_NAME = "rpc_public_lookup_student_results"
 
 VALID_STATUSES = {
     "success",
@@ -27,7 +30,7 @@ class PublicLookupServiceError(RuntimeError):
 
 
 class PublicLookupService:
-    """Calls the public student lookup RPC using server-side credentials."""
+    """Calls public student lookup RPCs using server-side credentials."""
 
     def __init__(
         self,
@@ -125,36 +128,20 @@ class PublicLookupService:
 
         return normalized.isoformat()
 
-    def lookup_student(
+    def _call_rpc(
         self,
-        student_code: str,
-        date_of_birth: date | str,
+        rpc_name: str,
+        payload: dict[str, Any],
     ) -> dict[str, Any]:
-        """Look up a student's results for the active academic year."""
+        """Call a restricted Supabase RPC and validate its response."""
 
-        normalized_code = self._normalize_student_code(
-            student_code
-        )
-        normalized_dob = self._normalize_date_of_birth(
-            date_of_birth
-        )
-
-        endpoint = (
-            f"{self.url}/rest/v1/rpc/{RPC_NAME}"
-        )
+        endpoint = f"{self.url}/rest/v1/rpc/{rpc_name}"
 
         headers = {
             "apikey": self.service_role_key,
-            "Authorization": (
-                f"Bearer {self.service_role_key}"
-            ),
+            "Authorization": f"Bearer {self.service_role_key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
-        }
-
-        payload = {
-            "p_student_code": normalized_code,
-            "p_date_of_birth": normalized_dob,
         }
 
         try:
@@ -165,7 +152,6 @@ class PublicLookupService:
                 timeout=self.timeout_seconds,
             )
             response.raise_for_status()
-
             result = response.json()
 
         except httpx.TimeoutException as exc:
@@ -205,7 +191,85 @@ class PublicLookupService:
                 "Không thể xác định trạng thái tra cứu."
             )
 
-        if status == "success":
+        return result
+
+    def lookup_student_academic_years(
+        self,
+        student_code: str,
+        date_of_birth: date | str,
+    ) -> dict[str, Any]:
+        """Authenticate a student and return their enrolled academic years."""
+
+        normalized_code = self._normalize_student_code(student_code)
+        normalized_dob = self._normalize_date_of_birth(date_of_birth)
+
+        result = self._call_rpc(
+            RPC_YEARS_NAME,
+            {
+                "p_student_code": normalized_code,
+                "p_date_of_birth": normalized_dob,
+            },
+        )
+
+        if result.get("status") == "success":
+            student = result.get("student")
+            academic_years = result.get("academic_years")
+
+            if not isinstance(student, dict):
+                raise PublicLookupServiceError(
+                    "Dữ liệu học sinh trả về không hợp lệ."
+                )
+
+            if not isinstance(academic_years, list):
+                raise PublicLookupServiceError(
+                    "Danh sách năm học trả về không hợp lệ."
+                )
+
+            for item in academic_years:
+                if (
+                    not isinstance(item, dict)
+                    or not item.get("id")
+                    or not item.get("display_name")
+                ):
+                    raise PublicLookupServiceError(
+                        "Thông tin năm học trả về chưa đầy đủ."
+                    )
+
+        return result
+
+    def lookup_student(
+        self,
+        student_code: str,
+        date_of_birth: date | str,
+        academic_year_id: str,
+    ) -> dict[str, Any]:
+        """Look up a student's results for the selected academic year."""
+
+        normalized_code = self._normalize_student_code(student_code)
+        normalized_dob = self._normalize_date_of_birth(date_of_birth)
+
+        if not isinstance(academic_year_id, str):
+            raise PublicLookupServiceError(
+                "Năm học được chọn không hợp lệ."
+            )
+
+        try:
+            normalized_year_id = str(UUID(academic_year_id.strip()))
+        except (ValueError, AttributeError) as exc:
+            raise PublicLookupServiceError(
+                "Năm học được chọn không hợp lệ."
+            ) from exc
+
+        result = self._call_rpc(
+            RPC_RESULTS_NAME,
+            {
+                "p_student_code": normalized_code,
+                "p_date_of_birth": normalized_dob,
+                "p_academic_year_id": normalized_year_id,
+            },
+        )
+
+        if result.get("status") == "success":
             required_keys = {
                 "student",
                 "academic_year",
@@ -219,5 +283,26 @@ class PublicLookupService:
                 raise PublicLookupServiceError(
                     "Dữ liệu kết quả tra cứu chưa đầy đủ."
                 )
+
+            if not isinstance(result.get("student"), dict):
+                raise PublicLookupServiceError(
+                    "Thông tin học sinh trả về không hợp lệ."
+                )
+
+            if not isinstance(result.get("academic_year"), dict):
+                raise PublicLookupServiceError(
+                    "Thông tin năm học trả về không hợp lệ."
+                )
+
+            for key in (
+                "semesters",
+                "subjects",
+                "summaries",
+                "subject_comments",
+            ):
+                if not isinstance(result.get(key), list):
+                    raise PublicLookupServiceError(
+                        "Dữ liệu kết quả tra cứu không hợp lệ."
+                    )
 
         return result
