@@ -182,46 +182,56 @@ def render_public_lookup_result(result):
         key=lambda item: int(item["semester_no"])
     )
 
-    if not semester_options:
-        st.info("Năm học hiện tại chưa có dữ liệu học kỳ.")
-        return
+    selected_semester_no = None
+    selected_semester_label = None
 
-    semester_labels = {
-        int(item["semester_no"]): item.get(
-            "semester_name",
-            f"Học kỳ {item['semester_no']}",
+    if semester_options:
+        semester_labels = {
+            int(item["semester_no"]): item.get(
+                "semester_name",
+                f"Học kỳ {item['semester_no']}",
+            )
+            for item in semester_options
+        }
+
+        selected_semester_no = st.radio(
+            "Chọn học kỳ",
+            options=list(semester_labels.keys()),
+            format_func=lambda value: semester_labels[value],
+            horizontal=True,
+            key="public_lookup_selected_semester",
         )
-        for item in semester_options
-    }
 
-    selected_semester_no = st.radio(
-        "Chọn học kỳ",
-        options=list(semester_labels.keys()),
-        format_func=lambda value: semester_labels[value],
-        horizontal=True,
-        key="public_lookup_selected_semester",
-    )
+        selected_semester_label = semester_labels[
+            selected_semester_no
+        ]
+
+    else:
+        st.info(
+            "Năm học này chưa có dữ liệu học kỳ được thiết lập."
+        )
 
     # --------------------------------------------------
     # TỔNG KẾT HỌC KỲ
     # --------------------------------------------------
 
-    semester_summary = next(
-        (
-            item for item in summaries
-            if item.get("period_type") == "semester"
-            and item.get("semester_no") is not None
-            and int(item["semester_no"]) == selected_semester_no
-        ),
-        None,
-    )
+    if selected_semester_no is not None:
+        semester_summary = next(
+            (
+                item for item in summaries
+                if item.get("period_type") == "semester"
+                and item.get("semester_no") is not None
+                and int(item["semester_no"]) == selected_semester_no
+            ),
+            None,
+        )
 
-    render_student_summary(
-        semester_summary,
-        f"TỔNG KẾT {semester_labels[selected_semester_no].upper()}",
-    )
+        render_student_summary(
+            semester_summary,
+            f"TỔNG KẾT {selected_semester_label.upper()}",
+        )
 
-    st.divider()
+        st.divider()
 
     # --------------------------------------------------
     # KẾT QUẢ CÁC MÔN HỌC
@@ -234,13 +244,17 @@ def render_public_lookup_result(result):
     subject_has_data = False
 
     for subject in subjects:
-        subject_name = subject.get("subject_name") or "Chưa xác định"
+        subject_name = (
+            subject.get("subject_name") or "Chưa xác định"
+        )
+
         components = subject.get("components") or []
         grades = subject.get("grades") or []
 
         semester_grades = [
             grade for grade in grades
-            if grade.get("period_type") == "semester"
+            if selected_semester_no is not None
+            and grade.get("period_type") == "semester"
             and grade.get("semester_no") is not None
             and int(grade["semester_no"]) == selected_semester_no
         ]
@@ -295,7 +309,13 @@ def render_public_lookup_result(result):
             else:
                 st.info("Chưa có dữ liệu đánh giá môn học.")
 
-    if not subject_has_data:
+    if not subjects:
+        st.info(
+            "Chưa có danh sách môn học được cấu hình "
+            "cho năm học này."
+        )
+
+    elif not subject_has_data:
         st.info(
             "Chưa có điểm học kỳ được cập nhật "
             "cho các môn học."
@@ -309,7 +329,8 @@ def render_public_lookup_result(result):
 
     semester_comments = [
         item for item in comments
-        if item.get("semester_no") is not None
+        if selected_semester_no is not None
+        and item.get("semester_no") is not None
         and int(item["semester_no"]) == selected_semester_no
     ]
 
@@ -321,7 +342,9 @@ def render_public_lookup_result(result):
             [
                 {
                     "Môn học": item.get("subject_name") or "—",
-                    "Lần đánh giá": item.get("assessment_code") or "—",
+                    "Lần đánh giá": (
+                        item.get("assessment_code") or "—"
+                    ),
                     "Kết quả": item.get("result") or "—",
                     "Nhận xét": item.get("note") or "—",
                 }
@@ -330,10 +353,17 @@ def render_public_lookup_result(result):
             use_container_width=True,
             hide_index=True,
         )
-    else:
+
+    elif selected_semester_no is not None:
         st.info(
             "Chưa có nhận xét, đánh giá môn học "
             "trong học kỳ này."
+        )
+
+    else:
+        st.info(
+            "Chưa có dữ liệu học kỳ để hiển thị "
+            "nhận xét, đánh giá môn học."
         )
 
     # --------------------------------------------------
@@ -363,16 +393,19 @@ def render_public_lookup_result(result):
                     }
                 )
 
+    st.divider()
+    st.markdown("### ĐIỂM TỔNG KẾT MÔN CẢ NĂM")
+
     if annual_grade_rows:
-        with st.expander(
-            "XEM ĐIỂM TỔNG KẾT MÔN CẢ NĂM",
-            expanded=False,
-        ):
-            st.dataframe(
-                annual_grade_rows,
-                use_container_width=True,
-                hide_index=True,
-            )
+        st.dataframe(
+            annual_grade_rows,
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info(
+            "Chưa có điểm tổng kết môn cả năm được cập nhật."
+        )
 
 # --------------------------------------------------
 # 3. KHỞI TẠO TRẠNG THÁI
