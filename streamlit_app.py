@@ -1053,6 +1053,7 @@ st.info(
     "tích hợp ở các bước tiếp theo."
 )
 
+
 # --------------------------------------------------
 # 8.1. KIỂM TRA QUYỀN QUẢN TRỊ VÀ GIÁO VIÊN
 # --------------------------------------------------
@@ -1068,15 +1069,19 @@ if access_token:
         is_admin = True
 
     except AdminServiceError:
-        try:
-            is_teacher_user = admin_service.is_active_teacher(
-                access_token
-            )
+        is_admin = False
 
-        except AdminServiceError as exc:
+    try:
+        is_teacher_user = admin_service.is_active_teacher(
+            access_token
+        )
+
+    except AdminServiceError as exc:
+        if not is_admin:
             st.error(
                 f"Không thể xác minh quyền truy cập: {exc}"
             )
+
 
 # --------------------------------------------------
 # 8.2. GIAO DIỆN QUẢN TRỊ TÀI KHOẢN
