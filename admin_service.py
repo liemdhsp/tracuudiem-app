@@ -142,21 +142,22 @@ class AdminService:
 
         return user_id
 
+    
     def verify_active_user(self, access_token: str) -> str:
         """Verify the Auth identity and require an active user profile."""
-
+    
         if not isinstance(access_token, str) or not access_token.strip():
             raise AdminServiceError(
                 "Phiên đăng nhập không hợp lệ. Vui lòng đăng nhập lại."
             )
-
+    
         try:
             actor_headers = {
                 "apikey": self.auth_service.anon_key,
                 "Authorization": f"Bearer {access_token.strip()}",
                 "Content-Type": "application/json",
             }
-
+    
             response = httpx.get(
                 f"{self.url}/auth/v1/user",
                 headers=actor_headers,
@@ -165,20 +166,20 @@ class AdminService:
             response.raise_for_status()
             auth_user = response.json()
             user_id = str(auth_user.get("id", "")).strip()
-
+    
             if not user_id:
                 raise AdminServiceError(
                     "Không xác định được tài khoản đang đăng nhập."
                 )
-
+    
             result = (
                 self.db.table("user_profiles")
-                .select("id, role, is_active")
+                .select("id, role, is_active, is_teacher")
                 .eq("id", user_id)
                 .limit(1)
                 .execute()
             )
-
+    
         except AdminServiceError:
             raise
         except Exception as exc:
@@ -186,29 +187,136 @@ class AdminService:
                 "Không thể xác minh trạng thái tài khoản. "
                 "Vui lòng thử đăng nhập lại."
             ) from exc
-
+    
         profiles = result.data or []
-
+    
         if not profiles:
             raise AdminServiceError(
                 "Tài khoản chưa có hồ sơ trong hệ thống."
             )
-
+    
         profile = profiles[0]
-
+    
         if profile.get("is_active") is not True:
             raise AdminServiceError(
                 "Tài khoản đã bị vô hiệu hóa. "
                 "Vui lòng liên hệ quản trị viên."
             )
-
-        if profile.get("role") not in ("admin", "teacher"):
+    
+        is_admin = profile.get("role") == "admin"
+        is_teacher = (
+            profile.get("role") == "teacher"
+            or profile.get("is_teacher") is True
+        )
+    
+        if not is_admin and not is_teacher:
             raise AdminServiceError(
                 "Tài khoản không có quyền truy cập hệ thống."
             )
-
+    
         return user_id
-        
+
+    def get_teacher_class_roster(
+        self,
+        access_token: str,
+        academic_year_id: str,
+        class_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Get the authorized class roster for the authenticated user."""
+
+        import uuid
+
+        # Verify the Auth identity and derive actor_id from the access token.
+        actor_id = self.verify_active_user(access_token)
+
+        # Validate academic year UUID.
+        try:
+            academic_year_uuid = str(uuid.UUID(str(academic_year_id).strip()))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise AdminServiceError(
+                "Mã năm học không hợp lệ."
+            ) from exc
+
+        # Validate optional class UUID.
+        class_uuid = None
+        if class_id is not None:
+            try:
+                class_uuid = str(uuid.UUID(str(class_id).strip()))
+            except (TypeError, ValueError, AttributeError) as exc:
+                raise AdminServiceError(
+                    "Mã lớp không hợp lệ."
+                ) from exc
+
+        try:
+            response = self.db.rpc(
+                "rpc_get_teacher_class_roster",
+                {
+                    "p_actor_id": actor_id,
+                    "p_academic_year_id": academic_year_uuid,
+                    "p_class_id": class_uuid,
+                },
+            ).execute()
+
+            result = response.data
+
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể tải danh sách lớp và học sinh. "
+                "Vui lòng thử lại hoặc liên hệ quản trị viên."
+            ) from exc
+
+        if not isinstance(result, dict):
+            raise AdminServiceError(
+                "Dữ liệu danh sách lớp trả về không đúng định dạng."
+            )
+
+        if result.get("success") is not True:
+            message = str(
+                result.get("message")
+                or "Không thể tải danh sách lớp được phân công."
+            )
+            raise AdminServiceError(message)
+
+        classes = result.get("classes")
+        if not isinstance(classes, list):
+            raise AdminServiceError(
+                "Dữ liệu danh sách lớp không hợp lệ."
+            )
+
+        for class_item in classes:
+            if not isinstance(class_item, dict):
+                raise AdminServiceError(
+                    "Thông tin lớp trả về không hợp lệ."
+                )
+
+            students = class_item.get("students")
+            if not isinstance(students, list):
+                raise AdminServiceError(
+                    "Danh sách học sinh của lớp không hợp lệ."
+                )
+
+            for student in students:
+                if not isinstance(student, dict):
+                    raise AdminServiceError(
+                        "Thông tin học sinh trả về không hợp lệ."
+                    )
+
+                required_fields = (
+                    "student_id",
+                    "student_code",
+                    "full_name",
+                )
+                if any(
+                    not isinstance(student.get(field), str)
+                    or not student.get(field).strip()
+                    for field in required_fields
+                ):
+                    raise AdminServiceError(
+                        "Thông tin học sinh thiếu trường dữ liệu bắt buộc."
+                    )
+
+        return result
+
     # --------------------------------------------------
     # STUDENT IMPORT 2026-2027 (ADMIN ONLY / ATOMIC RPC)
     # --------------------------------------------------
