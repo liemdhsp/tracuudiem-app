@@ -351,6 +351,7 @@ class AdminService:
                 "Không thể tải danh sách năm học đang hoạt động."
             ) from exc
 
+
     def is_active_teacher(self, access_token: str) -> bool:
         """Check whether the authenticated user is an active teacher."""
 
@@ -375,11 +376,9 @@ class AdminService:
             profile = profiles[0]
 
             return (
-                profile.get("role") != "admin"
-                and (
-                    profile.get("role") == "teacher"
-                    or profile.get("is_teacher") is True
-                )
+                profile.get("role") == "admin"
+                or profile.get("role") == "teacher"
+                or profile.get("is_teacher") is True
             )
 
         except AdminServiceError:
@@ -388,6 +387,7 @@ class AdminService:
             raise AdminServiceError(
                 "Không thể xác định quyền giáo viên của tài khoản."
             ) from exc
+
     
     # --------------------------------------------------
     # STUDENT IMPORT 2026-2027 (ADMIN ONLY / ATOMIC RPC)
