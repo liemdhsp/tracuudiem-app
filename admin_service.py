@@ -350,7 +350,45 @@ class AdminService:
             raise AdminServiceError(
                 "Không thể tải danh sách năm học đang hoạt động."
             ) from exc
-            
+
+    def is_active_teacher(self, access_token: str) -> bool:
+        """Check whether the authenticated user is an active teacher."""
+
+        actor_id = self.verify_active_user(access_token)
+
+        try:
+            response = (
+                self.db.table("user_profiles")
+                .select("role, is_teacher")
+                .eq("id", actor_id)
+                .limit(1)
+                .execute()
+            )
+
+            profiles = response.data or []
+
+            if not profiles:
+                raise AdminServiceError(
+                    "Không tìm thấy hồ sơ tài khoản."
+                )
+
+            profile = profiles[0]
+
+            return (
+                profile.get("role") != "admin"
+                and (
+                    profile.get("role") == "teacher"
+                    or profile.get("is_teacher") is True
+                )
+            )
+
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể xác định quyền giáo viên của tài khoản."
+            ) from exc
+    
     # --------------------------------------------------
     # STUDENT IMPORT 2026-2027 (ADMIN ONLY / ATOMIC RPC)
     # --------------------------------------------------
