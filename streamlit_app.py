@@ -1044,10 +1044,11 @@ st.info(
 )
 
 # --------------------------------------------------
-# 8.1. KIỂM TRA QUYỀN QUẢN TRỊ
+# 8.1. KIỂM TRA QUYỀN QUẢN TRỊ VÀ GIÁO VIÊN
 # --------------------------------------------------
 
 is_admin = False
+is_teacher_user = False
 
 access_token = st.session_state.get("auth_access_token")
 
@@ -1057,7 +1058,15 @@ if access_token:
         is_admin = True
 
     except AdminServiceError:
-        is_admin = False
+        try:
+            is_teacher_user = admin_service.is_active_teacher(
+                access_token
+            )
+
+        except AdminServiceError as exc:
+            st.error(
+                f"Không thể xác minh quyền truy cập: {exc}"
+            )
 
 # --------------------------------------------------
 # 8.2. GIAO DIỆN QUẢN TRỊ TÀI KHOẢN
