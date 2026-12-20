@@ -578,6 +578,10 @@ if submitted_lookup:
                 )
 
                 if not academic_years:
+                    st.session_state["public_lookup_student"] = None
+                    st.session_state["public_lookup_student_code"] = None
+                    st.session_state["public_lookup_date_of_birth"] = None
+
                     st.session_state["public_lookup_message"] = (
                         "Thông tin học sinh hợp lệ nhưng chưa tìm thấy "
                         "năm học có hồ sơ trong hệ thống."
@@ -662,88 +666,94 @@ if lookup_student and academic_years:
     year_by_id = {
         str(item["id"]): item
         for item in academic_years
+        if isinstance(item, dict) and item.get("id")
     }
 
     year_ids = list(year_by_id.keys())
 
-    selected_year_id = st.selectbox(
-        "Chọn năm học cần tra cứu",
-        options=year_ids,
-        format_func=lambda year_id: (
-            year_by_id[year_id].get("display_name")
-            or year_by_id[year_id].get("year_code")
-            or year_id
-        ),
-        key="public_lookup_selected_year_id",
-    )
+    if not year_ids:
+        st.warning(
+            "Không tìm thấy mã năm học hợp lệ."
+        )
+    else:
+        selected_year_id = st.selectbox(
+            "Chọn năm học cần tra cứu",
+            options=year_ids,
+            format_func=lambda year_id: (
+                year_by_id[year_id].get("display_name")
+                or year_by_id[year_id].get("year_code")
+                or year_id
+            ),
+            key="public_lookup_selected_year_id",
+        )
 
-    # --------------------------------------------------
-    # BƯỚC 3. TRA CỨU KẾT QUẢ CỦA NĂM HỌC ĐƯỢC CHỌN
-    # --------------------------------------------------
-
-    if st.button(
-        "📊 XEM KẾT QUẢ HỌC TẬP",
-        type="primary",
-        use_container_width=True,
-        key="public_lookup_submit_selected_year",
-    ):
-        st.session_state["public_lookup_result"] = None
-        st.session_state["public_lookup_result_year_id"] = None
-        st.session_state["public_lookup_message"] = None
-
-        try:
-            public_lookup_service = get_public_lookup_service()
-
-            with st.spinner(
-                "Đang tải kết quả học tập của năm học được chọn..."
-            ):
-                lookup_result = (
-                    public_lookup_service.lookup_student(
-                        st.session_state["public_lookup_student_code"],
-                        st.session_state["public_lookup_date_of_birth"],
-                        selected_year_id,
+        # --------------------------------------------------
+        # BƯỚC 3. TRA CỨU KẾT QUẢ CỦA NĂM HỌC ĐƯỢC CHỌN
+        # --------------------------------------------------
+    
+        if st.button(
+            "📊 XEM KẾT QUẢ HỌC TẬP",
+            type="primary",
+            use_container_width=True,
+            key="public_lookup_submit_selected_year",
+        ):
+            st.session_state["public_lookup_result"] = None
+            st.session_state["public_lookup_result_year_id"] = None
+            st.session_state["public_lookup_message"] = None
+    
+            try:
+                public_lookup_service = get_public_lookup_service()
+    
+                with st.spinner(
+                    "Đang tải kết quả học tập của năm học được chọn..."
+                ):
+                    lookup_result = (
+                        public_lookup_service.lookup_student(
+                            st.session_state["public_lookup_student_code"],
+                            st.session_state["public_lookup_date_of_birth"],
+                            selected_year_id,
+                        )
                     )
-                )
-
-            result_status = lookup_result.get("status")
-
-            if result_status == "success":
-                st.session_state["public_lookup_result"] = (
-                    lookup_result
-                )
-
-                st.session_state["public_lookup_result_year_id"] = (
-                    selected_year_id
-                )
-
-            elif result_status == "invalid_credentials":
+    
+                result_status = lookup_result.get("status")
+    
+                if result_status == "success":
+                    st.session_state["public_lookup_result"] = (
+                        lookup_result
+                    )
+    
+                    st.session_state["public_lookup_result_year_id"] = (
+                        selected_year_id
+                    )
+    
+                elif result_status == "invalid_credentials":
+                    st.session_state["public_lookup_message"] = (
+                        "Không thể xác thực thông tin học sinh. "
+                        "Vui lòng thực hiện tra cứu lại."
+                    )
+    
+                elif result_status == "rate_limited":
+                    st.session_state["public_lookup_message"] = (
+                        "Bạn đã thực hiện quá số lượt tra cứu cho phép. "
+                        "Vui lòng chờ trước khi thử lại."
+                    )
+    
+                else:
+                    st.session_state["public_lookup_message"] = (
+                        "Không thể tải kết quả học tập. "
+                        "Vui lòng thử lại sau."
+                    )
+    
+            except PublicLookupServiceError as exc:
+                st.session_state["public_lookup_message"] = str(exc)
+    
+            except Exception:
                 st.session_state["public_lookup_message"] = (
-                    "Không thể xác thực thông tin học sinh. "
-                    "Vui lòng thực hiện tra cứu lại."
-                )
-
-            elif result_status == "rate_limited":
-                st.session_state["public_lookup_message"] = (
-                    "Bạn đã thực hiện quá số lượt tra cứu cho phép. "
-                    "Vui lòng chờ trước khi thử lại."
-                )
-
-            else:
-                st.session_state["public_lookup_message"] = (
-                    "Không thể tải kết quả học tập. "
+                    "Đã xảy ra lỗi trong quá trình tải kết quả học tập. "
                     "Vui lòng thử lại sau."
                 )
-
-        except PublicLookupServiceError as exc:
-            st.session_state["public_lookup_message"] = str(exc)
-
-        except Exception:
-            st.session_state["public_lookup_message"] = (
-                "Đã xảy ra lỗi trong quá trình tải kết quả học tập. "
-                "Vui lòng thử lại sau."
-            )
-
-        st.rerun()
+    
+            st.rerun()
 
 
 # --------------------------------------------------
@@ -2757,6 +2767,132 @@ if is_admin:
     except AdminServiceError as exc:
         st.error(str(exc))
 
+# --------------------------------------------------
+# 8.3. GIAO DIỆN GIÁO VIÊN
+# --------------------------------------------------
+
+if is_teacher_user:
+    st.divider()
+    st.subheader("👨‍🏫 KHÔNG GIAN GIÁO VIÊN")
+
+    st.caption(
+        "Xem các lớp được phân công giảng dạy hoặc chủ nhiệm "
+        "và danh sách học sinh thuộc các lớp đó."
+    )
+
+    try:
+        # Lấy danh sách năm học đang hoạt động.
+        academic_years = (
+            admin_service.get_active_academic_years_for_teacher(
+                access_token
+            )
+        )
+
+        if not academic_years:
+            st.warning("Hiện chưa có năm học đang hoạt động.")
+
+        else:
+            year_by_id = {
+                str(year["id"]): year
+                for year in academic_years
+                if year.get("id")
+            }
+
+            year_ids = list(year_by_id.keys())
+
+            selected_year_id = st.selectbox(
+                "Chọn năm học",
+                options=year_ids,
+                format_func=lambda year_id: (
+                    year_by_id[year_id].get("display_name")
+                    or year_by_id[year_id].get("year_code")
+                    or year_id
+                ),
+                key="teacher_roster_academic_year",
+            )
+
+            # Lấy danh sách lớp và học sinh theo quyền được phân công.
+            with st.spinner("Đang tải danh sách lớp và học sinh..."):
+                roster_data = (
+                    admin_service.get_teacher_class_roster(
+                        access_token,
+                        selected_year_id,
+                    )
+                )
+
+            classes = roster_data.get("classes", [])
+
+            st.info(
+                f"Năm học: **{roster_data.get('academic_year_name') or roster_data.get('academic_year_code')}**"
+                f" | Số lớp được phân công: **{len(classes)}**"
+            )
+
+            if not classes:
+                st.warning(
+                    "Bạn chưa có phân công chủ nhiệm hoặc giảng dạy "
+                    "trong năm học này."
+                )
+
+            else:
+                class_by_id = {
+                    str(item["class_id"]): item
+                    for item in classes
+                    if item.get("class_id")
+                }
+
+                class_ids = list(class_by_id.keys())
+
+                selected_class_id = st.selectbox(
+                    "Chọn lớp",
+                    options=class_ids,
+                    format_func=lambda class_id: (
+                        class_by_id[class_id].get("class_name")
+                        or class_id
+                    ),
+                    key=f"teacher_roster_class_{selected_year_id}",
+                )
+
+                selected_class = class_by_id[selected_class_id]
+                students = selected_class.get("students", [])
+
+                metric1, metric2, metric3 = st.columns(3)
+
+                metric1.metric(
+                    "Lớp",
+                    selected_class.get("class_name", ""),
+                )
+
+                metric2.metric(
+                    "Khối",
+                    selected_class.get("grade_level", ""),
+                )
+
+                metric3.metric(
+                    "Số học sinh",
+                    selected_class.get("student_count", len(students)),
+                )
+
+                st.markdown("### 📋 DANH SÁCH HỌC SINH")
+
+                if students:
+                    st.dataframe(
+                        [
+                            {
+                                "STT": index + 1,
+                                "Mã học sinh": student["student_code"],
+                                "Họ và tên": student["full_name"],
+                            }
+                            for index, student in enumerate(students)
+                        ],
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                else:
+                    st.info("Lớp hiện chưa có học sinh đang theo học.")
+
+    except AdminServiceError as exc:
+        st.error(str(exc))
+        
 # --------------------------------------------------
 # 9. ĐĂNG XUẤT
 # --------------------------------------------------
