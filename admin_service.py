@@ -317,6 +317,40 @@ class AdminService:
 
         return result
 
+    def get_active_academic_years_for_teacher(
+        self,
+        access_token: str,
+    ) -> list[dict[str, Any]]:
+        """Get active academic years for an authenticated user."""
+
+        # Verify the authenticated user without requiring admin privileges.
+        self.verify_active_user(access_token)
+
+        try:
+            response = (
+                self.db.table("academic_years")
+                .select("id, year_code, display_name, is_active")
+                .eq("is_active", True)
+                .order("year_code", desc=True)
+                .execute()
+            )
+
+            years = response.data or []
+
+            if not isinstance(years, list):
+                raise AdminServiceError(
+                    "Dữ liệu năm học trả về không hợp lệ."
+                )
+
+            return years
+
+        except AdminServiceError:
+            raise
+        except Exception as exc:
+            raise AdminServiceError(
+                "Không thể tải danh sách năm học đang hoạt động."
+            ) from exc
+            
     # --------------------------------------------------
     # STUDENT IMPORT 2026-2027 (ADMIN ONLY / ATOMIC RPC)
     # --------------------------------------------------
