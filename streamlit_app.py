@@ -6,6 +6,7 @@ import streamlit as st
 from student_import_ui import render_student_import_admin
 from auth_service import AuthServiceError, SupabaseAuthService
 from admin_service import AdminService, AdminServiceError
+from audit_log_service import AuditLogService, AuditLogServiceError
 from public_lookup_service import (
     PublicLookupService,
     PublicLookupServiceError,
@@ -76,6 +77,20 @@ def get_admin_service(auth_service):
     except Exception as exc:
         raise AdminServiceError(
             "Không thể khởi tạo dịch vụ quản trị."
+        ) from exc
+
+def get_audit_log_service(access_token):
+    """Khởi tạo dịch vụ đọc nhật ký thay đổi."""
+    try:
+        return AuditLogService.from_streamlit_secrets(
+            st.secrets,
+            access_token,
+        )
+    except AuditLogServiceError:
+        raise
+    except Exception as exc:
+        raise AuditLogServiceError(
+            "Không thể khởi tạo dịch vụ nhật ký thay đổi."
         ) from exc
 
 def get_public_lookup_service():
