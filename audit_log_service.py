@@ -54,6 +54,43 @@ class AuditLogService:
             anon_key=str(secrets.get("SUPABASE_ANON_KEY", "")),
             access_token=access_token,
         )
+
+    
+    def get_filter_options(self) -> dict[str, list[dict[str, Any]]]:
+        """Lấy danh sách người thao tác và lô nhập cho bộ lọc."""
+
+        try:
+            response = self.db.rpc(
+                "rpc_get_audit_log_filter_options",
+                {},
+            ).execute()
+
+            data = response.data
+
+            if not isinstance(data, dict):
+                raise AuditLogServiceError(
+                    "Dữ liệu bộ lọc nhật ký không hợp lệ."
+                )
+
+            actors = data.get("actors", [])
+            batches = data.get("batches", [])
+
+            if not isinstance(actors, list) or not isinstance(batches, list):
+                raise AuditLogServiceError(
+                    "Danh sách bộ lọc nhật ký không hợp lệ."
+                )
+
+            return {
+                "actors": actors,
+                "batches": batches,
+            }
+
+        except AuditLogServiceError:
+            raise
+        except Exception as exc:
+            raise AuditLogServiceError(
+                "Không thể tải danh sách bộ lọc nhật ký."
+            ) from exc
     
     def get_change_logs(
         self,
