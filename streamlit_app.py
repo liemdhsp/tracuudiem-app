@@ -1,5 +1,7 @@
 import time
-from datetime import date
+from datetime import date, datetime, time as dt_time
+from datetime import timezone, timedelta
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 
@@ -1106,6 +1108,454 @@ if is_admin:
     # NHẬP DANH SÁCH HỌC SINH NĂM HỌC 2026–2027
     render_student_import_admin(admin_service, access_token)
 
+    # --------------------------------------------------
+    # NHẬT KÝ THAY ĐỔI - CHỈ ADMIN
+    # --------------------------------------------------
+
+    with st.expander("🔎 NHẬT KÝ THAY ĐỔI", expanded=False):
+
+        audit_service = get_audit_log_service(access_token)
+
+        # Múi giờ hiển thị và lọc: Việt Nam (UTC+7).
+        audit_tz = ZoneInfo("Asia/Ho_Chi_Minh")
+
+        # --------------------------------------------------
+        # 1. TẢI DANH SÁCH TÙY CHỌN CHO BỘ LỌC
+        # --------------------------------------------------
+
+        
+        if "audit_filter_options" not in st.session_state:
+            try:
+                st.session_state["audit_filter_options"] = (
+                    audit_service.get_filter_options()
+                )
+                st.session_state["audit_filter_options_error"] = None
+
+            except AuditLogServiceError as exc:
+                st.session_state["audit_filter_options_error"] = str(exc)
+
+        # Cho phép thử tải lại ngay cả khi lần tải đầu tiên thất bại.
+        if st.button(
+            "🔄 Làm mới danh sách bộ lọc",
+            key="audit_refresh_filter_options",
+        ):
+            try:
+                st.session_state["audit_filter_options"] = (
+                    audit_service.get_filter_options()
+                )
+                st.session_state["audit_filter_options_error"] = None
+
+            except AuditLogServiceError as exc:
+                st.session_state["audit_filter_options_error"] = str(exc)
+
+            st.rerun()
+
+        if st.session_state.get("audit_filter_options_error"):
+            st.error(
+                "Không thể tải danh sách bộ lọc nhật ký: "
+                + st.session_state["audit_filter_options_error"]
+            )
+
+        else:
+            filter_options = st.session_state["audit_filter_options"]
+
+            actors = filter_options.get("actors", [])
+            batches = filter_options.get("batches", [])
+
+            actor_map = {
+                str(item["id"]): item.get(
+                    "full_name", "Không xác định"
+                )
+                for item in actors
+                if item.get("id")
+            }
+
+            batch_map = {
+                str(item["id"]): item.get(
+                    "batch_code", "Không xác định"
+                )
+                for item in batches
+                if item.get("id")
+            }
+    
+            # --------------------------------------------------
+            # 2. BỘ LỌC
+            # --------------------------------------------------
+    
+            actor_options = [""] + list(actor_map.keys())
+            batch_options = [""] + list(batch_map.keys())
+    
+            with st.form("audit_log_filter_form"):
+    
+                filter_col1, filter_col2 = st.columns(2)
+    
+                with filter_col1:
+                    start_date = st.date_input(
+                        "Từ ngày",
+                        value=None,
+                        format="DD/MM/YYYY",
+                        key="audit_start_date",
+                    )
+    
+                    selected_actor = st.selectbox(
+                        "Người thao tác",
+                        options=actor_options,
+                        format_func=lambda value: (
+                            "Tất cả người thao tác"
+                            if not value
+                            else actor_map.get(value, "Không xác định")
+                        ),
+                        key="audit_actor",
+                    )
+    
+                with filter_col2:
+                    end_date = st.date_input(
+                        "Đến ngày",
+                        value=None,
+                        format="DD/MM/YYYY",
+                        key="audit_end_date",
+                    )
+    
+                    selected_operation = st.selectbox(
+                        "Thao tác",
+                        options=["", "insert", "update", "delete"],
+                        format_func=lambda value: {
+                            "": "Tất cả thao tác",
+                            "insert": "Thêm",
+                            "update": "Sửa",
+                            "delete": "Xóa",
+                        }.get(value, value),
+                        key="audit_operation",
+                    )
+    
+                selected_batch = st.selectbox(
+                    "Lô nhập dữ liệu",
+                    options=batch_options,
+                    format_func=lambda value: (
+                        "Tất cả lô nhập"
+                        if not value
+                        else batch_map.get(value, "Không xác định")
+                    ),
+                    key="audit_batch",
+                )
+    
+                submitted = st.form_submit_button(
+                    "🔍 TRA CỨU",
+                    type="primary",
+                    use_container_width=True,
+                )
+    
+            # --------------------------------------------------
+            # 3. GHI NHẬN ĐIỀU KIỆN TRA CỨU
+            # --------------------------------------------------
+    
+            if submitted:
+    
+                if (
+                    start_date is not None
+                    and end_date is not None
+                    and start_date > end_date
+                ):
+                    st.error("Ngày bắt đầu không được lớn hơn ngày kết thúc.")
+    
+                else:
+                    st.session_state["audit_filters"] = {
+                        "start_date": start_date,
+                        "end_date": end_date,
+                        "changed_by": selected_actor or None,
+                        "operation": selected_operation or None,
+                        "import_batch_id": selected_batch or None,
+                    }
+    
+                    st.session_state["audit_page"] = 1
+                    st.session_state["audit_search_requested"] = True
+    
+            # --------------------------------------------------
+            # 4. PHÂN TRANG
+            # --------------------------------------------------
+    
+            current_page = st.session_state.get("audit_page", 1)
+    
+            previous_clicked = False
+            next_clicked = False
+    
+            if st.session_state.get("audit_has_searched", False):
+    
+                page_col1, page_col2, page_col3 = st.columns(
+                    [1, 2, 1]
+                )
+    
+                with page_col1:
+                    previous_clicked = st.button(
+                        "← Trang trước",
+                        disabled=current_page <= 1,
+                        key="audit_previous_page",
+                    )
+    
+                with page_col2:
+                    st.markdown(
+                        f"<div style='text-align:center'>"
+                        f"Trang <b>{current_page}</b>"
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
+    
+                with page_col3:
+                    next_clicked = st.button(
+                        "Trang sau →",
+                        disabled=not st.session_state.get(
+                            "audit_has_next", False
+                        ),
+                        key="audit_next_page",
+                    )
+    
+            if previous_clicked:
+                st.session_state["audit_page"] = max(
+                    1,
+                    current_page - 1,
+                )
+                st.session_state["audit_search_requested"] = True
+    
+            if next_clicked:
+                st.session_state["audit_page"] = current_page + 1
+                st.session_state["audit_search_requested"] = True
+    
+            # --------------------------------------------------
+            # 5. THỰC HIỆN TRUY VẤN KHI ADMIN YÊU CẦU
+            # --------------------------------------------------
+    
+            if st.session_state.pop(
+                "audit_search_requested", False
+            ):
+    
+                filters = st.session_state.get("audit_filters", {})
+    
+                start_at = None
+                end_at = None
+    
+                if filters.get("start_date"):
+                    start_at = datetime.combine(
+                        filters["start_date"],
+                        dt_time.min,
+                        tzinfo=audit_tz,
+                    ).isoformat()
+    
+                if filters.get("end_date"):
+                    end_at = datetime.combine(
+                        filters["end_date"],
+                        dt_time.max,
+                        tzinfo=audit_tz,
+                    ).isoformat()
+    
+                try:
+                    # Lấy 51 dòng để xác định còn trang tiếp theo hay không.
+                    result = audit_service.get_change_logs(
+                        start_at=start_at,
+                        end_at=end_at,
+                        changed_by=filters.get("changed_by"),
+                        operation=filters.get("operation"),
+                        import_batch_id=filters.get("import_batch_id"),
+                        page=st.session_state.get("audit_page", 1),
+                        page_size=51,
+                    )
+    
+                    st.session_state["audit_logs"] = result[:50]
+                    st.session_state["audit_has_next"] = (
+                        len(result) > 50
+                    )
+                    st.session_state["audit_has_searched"] = True
+                    st.session_state["audit_error"] = None
+    
+                except AuditLogServiceError as exc:
+                    st.session_state["audit_logs"] = []
+                    st.session_state["audit_error"] = str(exc)
+                    st.session_state["audit_has_searched"] = True
+    
+            # --------------------------------------------------
+            # 6. HIỂN THỊ KẾT QUẢ
+            # --------------------------------------------------
+    
+            if st.session_state.get("audit_error"):
+                st.error(st.session_state["audit_error"])
+    
+            elif st.session_state.get("audit_has_searched"):
+    
+                logs = st.session_state.get("audit_logs", [])
+    
+                if not logs:
+                    st.info("Không tìm thấy nhật ký phù hợp.")
+    
+                else:
+                    st.caption(
+                        f"Hiển thị {len(logs)} bản ghi trên trang "
+                        f"{st.session_state.get('audit_page', 1)}."
+                    )
+    
+                    entity_labels = {
+                        "grades": "Điểm",
+                        "student_period_summaries": "Tổng kết học kỳ",
+                        "subject_comment_assessments": "Nhận xét đánh giá",
+                    }
+    
+                    operation_labels = {
+                        "insert": "Thêm",
+                        "update": "Sửa",
+                        "delete": "Xóa",
+                    }
+    
+                    display_rows = []
+                    detail_labels = {}
+    
+                    for log in logs:
+    
+                        log_id = str(log.get("id", ""))
+    
+                        changed_at = log.get("changed_at")
+    
+                        if changed_at:
+                            changed_at_local = (
+                                datetime.fromisoformat(
+                                    changed_at.replace("Z", "+00:00")
+                                )
+                                .astimezone(audit_tz)
+                                .strftime("%d/%m/%Y %H:%M:%S")
+                            )
+                        else:
+                            changed_at_local = ""
+    
+                        actor_id = str(log.get("changed_by") or "")
+                        batch_id = str(
+                            log.get("import_batch_id") or ""
+                        )
+    
+                        actor_name = actor_map.get(
+                            actor_id,
+                            "Không xác định",
+                        )
+    
+                        batch_code = batch_map.get(
+                            batch_id,
+                            "Thao tác thủ công"
+                            if not batch_id
+                            else "Không xác định",
+                        )
+    
+                        entity_name = entity_labels.get(
+                            log.get("entity_table"),
+                            log.get("entity_table", ""),
+                        )
+    
+                        operation_name = operation_labels.get(
+                            log.get("operation"),
+                            log.get("operation", ""),
+                        )
+    
+                        display_rows.append({
+                            "Thời gian": changed_at_local,
+                            "Người thao tác": actor_name,
+                            "Đối tượng": entity_name,
+                            "Mã bản ghi": log.get("entity_id", ""),
+                            "Thao tác": operation_name,
+                            "Nguồn": log.get("change_source", ""),
+                            "Lô nhập": batch_code,
+                        })
+    
+                        detail_labels[log_id] = (
+                            f"{changed_at_local} | "
+                            f"{actor_name} | "
+                            f"{entity_name} | "
+                            f"{operation_name}"
+                        )
+    
+                    st.dataframe(
+                        display_rows,
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+    
+                    # --------------------------------------------------
+                    # 7. XEM CHI TIẾT DỮ LIỆU TRƯỚC VÀ SAU
+                    # --------------------------------------------------
+    
+                    log_ids = [
+                        str(log.get("id", ""))
+                        for log in logs
+                        if log.get("id")
+                    ]
+    
+                    log_map = {
+                        str(log.get("id")): log
+                        for log in logs
+                        if log.get("id")
+                    }
+    
+                    if log_ids:
+    
+                        selected_log_id = st.selectbox(
+                            "Chọn bản ghi để xem chi tiết",
+                            options=log_ids,
+                            format_func=lambda value: detail_labels.get(
+                                value,
+                                value,
+                            ),
+                            key="audit_selected_log",
+                        )
+    
+                        selected_log = log_map[selected_log_id]
+    
+                        st.markdown("**Thông tin thay đổi**")
+    
+                        info_col1, info_col2 = st.columns(2)
+    
+                        with info_col1:
+                            st.write(
+                                "**Người thao tác:**",
+                                actor_map.get(
+                                    str(selected_log.get("changed_by") or ""),
+                                    "Không xác định",
+                                ),
+                            )
+    
+                            st.write(
+                                "**Nguồn thay đổi:**",
+                                selected_log.get("change_source") or "",
+                            )
+    
+                        with info_col2:
+                            st.write(
+                                "**Lý do thay đổi:**",
+                                selected_log.get("change_reason")
+                                or "Không có",
+                            )
+    
+                            st.write(
+                                "**Mã lô nhập:**",
+                                batch_map.get(
+                                    str(
+                                        selected_log.get(
+                                            "import_batch_id"
+                                        ) or ""
+                                    ),
+                                    "Thao tác thủ công",
+                                ),
+                            )
+    
+                        old_col, new_col = st.columns(2)
+    
+                        with old_col:
+                            st.markdown("**Dữ liệu trước thay đổi**")
+                            st.json(
+                                selected_log.get("old_data"),
+                                expanded=False,
+                            )
+    
+                        with new_col:
+                            st.markdown("**Dữ liệu sau thay đổi**")
+                            st.json(
+                                selected_log.get("new_data"),
+                                expanded=False,
+                            )
+    
     st.divider()
     st.subheader("🔐 QUẢN TRỊ TÀI KHOẢN")
 
