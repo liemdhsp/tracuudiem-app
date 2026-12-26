@@ -1250,14 +1250,19 @@ if is_admin:
             # --------------------------------------------------
     
             if submitted:
-    
                 if (
                     start_date is not None
                     and end_date is not None
                     and start_date > end_date
                 ):
-                    st.error("Ngày bắt đầu không được lớn hơn ngày kết thúc.")
-    
+                    st.session_state["audit_logs"] = []
+                    st.session_state["audit_has_next"] = False
+                    st.session_state["audit_search_requested"] = False
+                    st.session_state["audit_error"] = (
+                        "Ngày bắt đầu không được lớn hơn ngày kết thúc."
+                    )
+                    st.session_state["audit_has_searched"] = True
+                    st.session_state.pop("audit_selected_log", None)
                 else:
                     st.session_state["audit_filters"] = {
                         "start_date": start_date,
@@ -1266,9 +1271,11 @@ if is_admin:
                         "operation": selected_operation or None,
                         "import_batch_id": selected_batch or None,
                     }
-    
+
                     st.session_state["audit_page"] = 1
                     st.session_state["audit_search_requested"] = True
+                    st.session_state["audit_error"] = None
+                    st.session_state.pop("audit_selected_log", None)
     
             # --------------------------------------------------
             # 4. PHÂN TRANG
@@ -1292,14 +1299,6 @@ if is_admin:
                         key="audit_previous_page",
                     )
     
-                with page_col2:
-                    st.markdown(
-                        f"<div style='text-align:center'>"
-                        f"Trang <b>{current_page}</b>"
-                        f"</div>",
-                        unsafe_allow_html=True,
-                    )
-    
                 with page_col3:
                     next_clicked = st.button(
                         "Trang sau →",
@@ -1319,6 +1318,11 @@ if is_admin:
             if next_clicked:
                 st.session_state["audit_page"] = current_page + 1
                 st.session_state["audit_search_requested"] = True
+
+            current_page = st.session_state.get("audit_page", 1)
+
+            if st.session_state.get("audit_has_searched", False):
+                st.caption(f"Trang hiện tại: {current_page}")
     
             # --------------------------------------------------
             # 5. THỰC HIỆN TRUY VẤN KHI ADMIN YÊU CẦU
@@ -1368,8 +1372,10 @@ if is_admin:
     
                 except AuditLogServiceError as exc:
                     st.session_state["audit_logs"] = []
+                    st.session_state["audit_has_next"] = False
                     st.session_state["audit_error"] = str(exc)
                     st.session_state["audit_has_searched"] = True
+                    st.session_state.pop("audit_selected_log", None)
     
             # --------------------------------------------------
             # 6. HIỂN THỊ KẾT QUẢ
@@ -1498,7 +1504,7 @@ if is_admin:
                                 value,
                                 value,
                             ),
-                            key="audit_selected_log",
+                            key=f"audit_selected_log_page_{current_page}",
                         )
     
                         selected_log = log_map[selected_log_id]
