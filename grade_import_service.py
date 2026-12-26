@@ -493,7 +493,8 @@ class GradeImportService:
         self.db = SyncPostgrestClient(
             f"{self.url}/rest/v1",
             headers={
-                    "apikey": self.service_role_key,
+                "apikey": self.service_role_key,
+                "Authorization": f"Bearer {self.service_role_key}",
             },
             timeout=self.timeout_seconds,
         )
