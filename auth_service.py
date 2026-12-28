@@ -82,7 +82,11 @@ class SupabaseAuthService:
             refresh_token=refresh_token,
             user_id=user_id,
             email=user.get("email"),
-            expires_at=expires_at if isinstance(expires_at, int) else None,
+            expires_at=(
+                expires_at
+                if isinstance(expires_at, int) and not isinstance(expires_at, bool)
+                else None
+            ),
         )
 
     @staticmethod
