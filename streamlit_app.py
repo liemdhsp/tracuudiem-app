@@ -444,11 +444,32 @@ def refresh_auth_if_needed(auth_service):
     refresh_token = st.session_state.get("auth_refresh_token")
     expires_at = st.session_state.get("auth_expires_at")
 
-    if not access_token:
+    if not isinstance(access_token, str) or not access_token.strip():
+        clear_auth_session()
         return
 
-    # Làm mới trước khi access token hết hạn 60 giây.
-    if isinstance(expires_at, int) and expires_at <= int(time.time()) + 60:
+    # Không có expires_at: giữ phiên để verify_active_user kiểm tra.
+    if expires_at is None:
+        return
+
+    # Không chấp nhận Boolean hoặc dữ liệu thời hạn sai kiểu.
+    if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+        clear_auth_session()
+        st.session_state["auth_notice"] = (
+            "Thông tin thời hạn phiên không hợp lệ. Vui lòng đăng nhập lại."
+        )
+        return
+
+    # Chỉ refresh khi access token sắp hết hạn.
+    if expires_at <= int(time.time()) + 60:
+
+        if not isinstance(refresh_token, str) or not refresh_token.strip():
+            clear_auth_session()
+            st.session_state["auth_notice"] = (
+                "Không tìm thấy thông tin làm mới phiên. Vui lòng đăng nhập lại."
+            )
+            return
+
         try:
             new_session = auth_service.refresh_session(refresh_token)
             save_auth_session(new_session)
