@@ -216,6 +216,7 @@ class AdminService:
     
         return user_id
 
+
     def get_teacher_class_roster(
         self,
         access_token: str,
@@ -289,6 +290,56 @@ class AdminService:
                     "Thông tin lớp trả về không hợp lệ."
                 )
 
+            # Validate required class fields.
+            required_class_fields = (
+                "class_id",
+                "class_name",
+                "grade_level",
+                "student_count",
+            )
+
+            if any(
+                field not in class_item
+                or class_item[field] is None
+                for field in required_class_fields
+            ):
+                raise AdminServiceError(
+                    "Thông tin lớp thiếu trường dữ liệu bắt buộc."
+                )
+
+            if (
+                not isinstance(class_item["class_id"], str)
+                or not class_item["class_id"].strip()
+            ):
+                raise AdminServiceError(
+                    "Mã lớp trả về không hợp lệ."
+                )
+
+            if (
+                not isinstance(class_item["class_name"], str)
+                or not class_item["class_name"].strip()
+            ):
+                raise AdminServiceError(
+                    "Tên lớp trả về không hợp lệ."
+                )
+
+            if (
+                not isinstance(class_item["grade_level"], int)
+                or isinstance(class_item["grade_level"], bool)
+            ):
+                raise AdminServiceError(
+                    "Khối lớp trả về không hợp lệ."
+                )
+
+            if (
+                not isinstance(class_item["student_count"], int)
+                or isinstance(class_item["student_count"], bool)
+                or class_item["student_count"] < 0
+            ):
+                raise AdminServiceError(
+                    "Số lượng học sinh của lớp không hợp lệ."
+                )
+
             students = class_item.get("students")
             if not isinstance(students, list):
                 raise AdminServiceError(
@@ -306,6 +357,7 @@ class AdminService:
                     "student_code",
                     "full_name",
                 )
+
                 if any(
                     not isinstance(student.get(field), str)
                     or not student.get(field).strip()
