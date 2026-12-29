@@ -47,9 +47,23 @@ class SupabaseAuthService:
         cls,
         secrets: Mapping[str, Any],
     ) -> "SupabaseAuthService":
+        supabase_url = secrets.get("SUPABASE_URL")
+        anon_key = secrets.get("SUPABASE_ANON_KEY")
+    
+        if (
+            not isinstance(supabase_url, str)
+            or not supabase_url.strip()
+            or not isinstance(anon_key, str)
+            or not anon_key.strip()
+        ):
+            raise AuthServiceError(
+                "Thiếu hoặc sai cấu hình SUPABASE_URL "
+                "hoặc SUPABASE_ANON_KEY trong Streamlit secrets."
+            )
+    
         return cls(
-            supabase_url=str(secrets.get("SUPABASE_URL", "")),
-            anon_key=str(secrets.get("SUPABASE_ANON_KEY", "")),
+            supabase_url=supabase_url.strip(),
+            anon_key=anon_key.strip(),
         )
 
     def _headers(self, access_token: str | None = None) -> dict[str, str]:
