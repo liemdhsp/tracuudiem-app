@@ -33,13 +33,19 @@ class SupabaseAuthService:
         anon_key: str,
         timeout_seconds: float = 30.0,
     ) -> None:
-        if not supabase_url or not anon_key:
+        if (
+            not isinstance(supabase_url, str)
+            or not supabase_url.strip()
+            or not isinstance(anon_key, str)
+            or not anon_key.strip()
+        ):
             raise AuthServiceError(
-                "Thiếu SUPABASE_URL hoặc SUPABASE_ANON_KEY trong Streamlit secrets."
+                "Thiếu hoặc sai cấu hình SUPABASE_URL "
+                "hoặc SUPABASE_ANON_KEY trong Streamlit secrets."
             )
-
-        self.url = supabase_url.rstrip("/")
-        self.anon_key = anon_key
+    
+        self.url = supabase_url.strip().rstrip("/")
+        self.anon_key = anon_key.strip()
         self.timeout_seconds = timeout_seconds
 
     @classmethod
