@@ -68,11 +68,23 @@ class AdminService:
         secrets: Mapping[str, Any],
         auth_service: SupabaseAuthService,
     ) -> "AdminService":
+        supabase_url = secrets.get("SUPABASE_URL")
+        service_role_key = secrets.get("SUPABASE_SERVICE_ROLE_KEY")
+    
+        if (
+            not isinstance(supabase_url, str)
+            or not supabase_url.strip()
+            or not isinstance(service_role_key, str)
+            or not service_role_key.strip()
+        ):
+            raise AdminServiceError(
+                "Thiếu hoặc sai cấu hình SUPABASE_URL "
+                "hoặc SUPABASE_SERVICE_ROLE_KEY trong Streamlit secrets."
+            )
+    
         return cls(
-            supabase_url=str(secrets.get("SUPABASE_URL", "")),
-            service_role_key=str(
-                secrets.get("SUPABASE_SERVICE_ROLE_KEY", "")
-            ),
+            supabase_url=supabase_url.strip(),
+            service_role_key=service_role_key.strip(),
             auth_service=auth_service,
         )
 
