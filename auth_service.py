@@ -274,25 +274,28 @@ class SupabaseAuthService:
                 "Không thể kết nối Supabase để cập nhật mật khẩu."
             ) from exc
 
-    def sign_out(self, access_token: str) -> None:
-        if not isinstance(access_token, str) or not access_token.strip():
-            return
+def sign_out(self, access_token: str) -> None:
+    if not isinstance(access_token, str) or not access_token.strip():
+        raise AuthServiceError(
+            "Không tìm thấy access token để đăng xuất trên Supabase."
+        )
 
-        try:
-            response = httpx.post(
-                f"{self.url}/auth/v1/logout",
-                headers=self._headers(access_token.strip()),
-                timeout=self.timeout_seconds,
+    try:
+        response = httpx.post(
+            f"{self.url}/auth/v1/logout",
+            params={"scope": "local"},
+            headers=self._headers(access_token.strip()),
+            timeout=self.timeout_seconds,
+        )
+
+        if response.is_error:
+            raise AuthServiceError(
+                "Không thể kết thúc phiên trên Supabase Auth."
             )
 
-            if response.is_error:
-                raise AuthServiceError(
-                    "Không thể kết thúc phiên trên Supabase Auth."
-                )
-
-        except AuthServiceError:
-            raise
-        except Exception as exc:
-            raise AuthServiceError(
-                "Không thể kết nối Supabase để đăng xuất."
-            ) from exc
+    except AuthServiceError:
+        raise
+    except Exception as exc:
+        raise AuthServiceError(
+            "Không thể kết nối Supabase để đăng xuất."
+        ) from exc
