@@ -532,23 +532,47 @@ class GradeImportService:
         try:
             profile_response = (
                 self.db.table("user_profiles")
-                .select("id, role, is_active")
+                .select("id, role, is_active, is_teacher")
                 .eq("id", user_id)
                 .limit(1)
                 .execute()
             )
             profiles = profile_response.data or []
+
         except Exception as exc:
-            raise ImportServiceError("Không thể kiểm tra hồ sơ và quyền tài khoản trong user_profiles.") from exc
+            raise ImportServiceError(
+                "Không thể kiểm tra hồ sơ và quyền tài khoản trong user_profiles."
+            ) from exc
+
         if not profiles:
-            raise ImportServiceError("Tài khoản chưa có hồ sơ trong user_profiles.")
+            raise ImportServiceError(
+                "Tài khoản chưa có hồ sơ trong user_profiles."
+            )
+
         profile = profiles[0]
+
         if profile.get("is_active") is not True:
             raise ImportServiceError("Tài khoản đã bị vô hiệu hóa.")
-        role = str(profile.get("role", ""))
-        if role not in {"admin", "teacher"}:
-            raise ImportServiceError("Tài khoản không có quyền sử dụng chức năng nhập dữ liệu.")
-        return Actor(user_id=user_id, role=role)
+
+        role = str(profile.get("role") or "")
+
+        is_admin = role == "admin"
+        is_teacher = (
+            role == "teacher"
+            or profile.get("is_teacher") is True
+        )
+
+        if not is_admin and not is_teacher:
+            raise ImportServiceError(
+                "Tài khoản không có quyền sử dụng chức năng nhập dữ liệu."
+            )
+
+        actor_role = "admin" if is_admin else "teacher"
+
+        return Actor(
+            user_id=user_id,
+            role=actor_role,
+        )
 
     @staticmethod
     def _rpc_data(response: Any, rpc_name: str, *, allow_success_false: bool = False) -> Any:
