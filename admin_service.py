@@ -365,6 +365,7 @@ class AdminService:
                     )
 
                 required_fields = (
+                    "enrollment_id",
                     "student_id",
                     "student_code",
                     "full_name",
@@ -378,6 +379,14 @@ class AdminService:
                     raise AdminServiceError(
                         "Thông tin học sinh thiếu trường dữ liệu bắt buộc."
                     )
+
+                try:
+                    uuid.UUID(student["enrollment_id"])
+                    uuid.UUID(student["student_id"])
+                except (ValueError, TypeError, AttributeError) as exc:
+                    raise AdminServiceError(
+                        "Mã định danh học sinh hoặc mã ghi danh không hợp lệ."
+                    ) from exc
 
         return result
 
